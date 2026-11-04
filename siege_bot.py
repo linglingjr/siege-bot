@@ -1,23 +1,27 @@
-"""Siege presence Discord bot (slash commands).
+"""Siege presence Discord bot (slash commands), with one status board PER CHANNEL.
 
-Everything is shown as ONE picture in ONE message (a dark table with each player's profile
-picture, name, state and activity). Under the picture there is one button per tracked player ("\U0001F514 Name"). Anyone can press it to be
-pinged when that player starts queuing (press again to turn it off). The ping is posted in the
-embed's channel and deletes itself after 30 seconds.
+Each channel that you /track someone in gets its own ONE message: a dark picture table with each
+player's profile picture, name, state and activity. Under the picture there is one button per
+tracked player ("\U0001F514 Name"). Anyone can press it to be pinged when that player starts
+queuing (press again to turn it off). The ping is posted in that board's channel and deletes
+itself after 30 seconds.
 
-Type these in a server channel:
+Boards are independent: every channel has its own list of players, its own message and its own
+buttons. The same player can be tracked in several channels. The bot still sends only ONE Ubisoft
+request per round, for every player on every board combined (each player once).
+
+Type these in the channel you want to use:
     /track player [name]  -> player can be a Ubisoft username OR a profile ID.
-                             Everyone is shown in ONE embed message. The first /track posts it
-                             in that channel; later /track commands add a person to the same
-                             message and keep editing it
-    /untrack player           -> stops tracking (profile ID or name) and removes them from the
-                             embed (the message is deleted when nobody is left)
-    /tracking                 -> lists what is being tracked
+                             The first /track in a channel posts that channel's status message;
+                             later /track commands in the SAME channel add a person to it
+    /untrack player       -> stops tracking in THIS channel (the message is deleted when nobody
+                             is left in this channel)
+    /tracking             -> lists what is tracked in THIS channel
 
 The ticket lives in ticket.txt, next to this script, not in run_bot.bat. The first time you run
 this, if ticket.txt does not exist yet, it is created from UBI_AUTHORIZATION in run_bot.bat (if
 set). After that, ticket.txt is what the bot reads. When Ubisoft refuses the ticket (401/403),
-every tracked embed shows "Ticket expired" and the bot waits; paste a fresh ticket into ticket.txt
+every board shows "Tracking stopped" and the bot waits; paste a fresh ticket into ticket.txt
 (replace the whole line, keep the "Ubi_v1 t=" start) and save, and tracking resumes on its own
 within about 10 seconds, with no restart. The ticket is never sent anywhere but Ubisoft, never
 printed, and never saved in tracked.json.
@@ -26,15 +30,16 @@ Settings come from environment variables set in run_bot.bat:
     UBI_AUTHORIZATION   copied into ticket.txt the first time, and again whenever you CHANGE it
                         (on Railway: change the variable and redeploy, no file editing needed)
     ALERT_USER_ID       optional: your Discord user ID (a number). When the ticket expires the
-                        bot posts an alert in the embed's channel and pings you
+                        bot posts an alert in the first board's channel and pings you
     DISCORD_BOT_TOKEN   your bot's token (it is a password; never share it)
     POLL_SECONDS        optional (default 25, never lower than 25)
     UBI_PLATFORM_APP_ID optional (sent as x-platform-appid, same as siege_presence.py)
+    DATA_DIR            optional: folder for ticket.txt and tracked.json (use a Railway volume)
 
-This file needs siege_presence.py in the same folder. It sends ONE Ubisoft request per round for
-all tracked players, never more often than every 25 seconds, and waits (no repeated retrying) on
-401/403 until ticket.txt is updated. The list of tracked players is saved in tracked.json (no
-ticket or token inside it). The script never prints the ticket or the bot token.
+This file needs siege_presence.py in the same folder. It waits (no repeated retrying) on 401/403
+until ticket.txt is updated. The list of boards and players is saved in tracked.json (no ticket
+or token inside it). An old tracked.json from the one-channel version is converted automatically.
+The script never prints the ticket or the bot token.
 """
 import asyncio
 import hashlib
@@ -44,7 +49,7 @@ import os
 import sys
 import time
 import uuid
-from datetime import datetime, timezone
+from datetime import datetime
 from typing import Optional
 
 import discord
@@ -347,30 +352,44 @@ def local_time_text(ts):
     return moment.strftime("%I:%M %p %Z").lstrip("0")
 
 
+class Board:
+    """One status message in one channel, with its own list of players.
+
+    players: profile id -> {"name": str, "notify": set of Discord user ids}
+    The live activity text of each player is NOT stored here; it is shared by all boards
+    (SiegeBot.presence), so a player on two boards is only asked about once.
+    """
+
+    def __init__(self, channel_id, message_id):
+        self.channel_id = int(channel_id)
+        self.message_id = int(message_id)
+        self.players = {}
+        self.render_sig = None
+
 
 class NotifyButton(discord.ui.Button):
     """One button per tracked player. Pressing it toggles a queue ping for whoever pressed."""
 
-    def __init__(self, pid, name, count):
+    def __init__(self, board, pid, name, count):
         label = name[:60] + ((" (" + str(count) + ")") if count else "")
         super().__init__(label=label, emoji="\U0001F514",
                          style=discord.ButtonStyle.primary if count else discord.ButtonStyle.secondary,
                          custom_id="notify:" + pid)
+        self.board = board
         self.pid = pid
 
     async def callback(self, interaction):
-        await client.toggle_notify(interaction, self.pid)
+        await client.toggle_notify(interaction, self.board, self.pid)
 
 
 class SiegeBot(discord.Client):
     def __init__(self):
         super().__init__(intents=discord.Intents.default())  # no privileged intents needed
         self.tree = app_commands.CommandTree(self)
-        self.tracked = {}          # profile id -> {name, status, since, checked}
-        self.board = None          # {"channel_id", "message_id"} of the ONE shared embed
+        self.boards = {}           # channel id -> Board (one status message per channel)
+        self.presence = {}           # profile id -> {status, since, checked}, shared by all boards
         self.legacy = []           # old one-embed-per-player messages, deleted once at start
         self.avatars = {}          # profile id -> (picture bytes or None, time fetched)
-        self.render_sig = None     # what the message showed last time, so it is only edited on a change
         self.alert = None          # {"channel_id", "message_id"} of the "ticket expired" alert
         self.stopped_reason = ""   # set when Ubisoft refuses; cleared once ticket.txt changes
         self.waiting_for_ticket = False
@@ -382,16 +401,78 @@ class SiegeBot(discord.Client):
         self.last_request = 0.0
         self.synced = False
 
+    # ---------- shared player info ----------
+    def ensure_status(self, pid):
+        if pid not in self.presence:
+            self.presence[pid] = {"status": None, "since": time.time(), "checked": None}
+        return self.presence[pid]
+
+    def status_for(self, pid):
+        return self.presence.get(pid) or {"status": None, "since": time.time(), "checked": None}
+
+    def all_pids(self):
+        """Every tracked player on every board, each one once, in a steady order."""
+        seen = {}
+        for board in self.boards.values():
+            for pid in board.players:
+                seen.setdefault(pid, None)
+        return list(seen)
+
+    def name_for(self, pid):
+        for board in self.boards.values():
+            if pid in board.players:
+                return board.players[pid]["name"]
+        return "Player " + pid[:8]
+
+    def prune_status(self):
+        """Forgets the live status of players no board tracks any more."""
+        keep = set(self.all_pids())
+        for pid in list(self.presence):
+            if pid not in keep:
+                del self.presence[pid]
+
+    def stopped_text(self):
+        return self.stopped_reason if self.waiting_for_ticket else ""
+
     # ---------- saving ----------
+    def read_players(self, items, board):
+        for item in items if isinstance(items, list) else []:
+            try:
+                pid = str(uuid.UUID(str(item["profile_id"])))
+                notify = set()
+                for user_id in item.get("notify") or []:
+                    try:
+                        notify.add(int(user_id))
+                    except (ValueError, TypeError):
+                        pass
+                board.players[pid] = {"name": str(item.get("name") or "Tracked player")[:40],
+                                      "notify": notify}
+                self.ensure_status(pid)
+            except (KeyError, ValueError, TypeError):
+                continue
+
+    def add_board(self, ref, players):
+        """Registers a board from a saved {"channel_id", "message_id"}; returns it or None."""
+        try:
+            board = Board(ref["channel_id"], ref["message_id"])
+        except (KeyError, ValueError, TypeError):
+            return None
+        if board.channel_id in self.boards:
+            # Two saved boards for one channel (can only happen with old data): keep the first.
+            self.legacy.append({"channel_id": board.channel_id, "message_id": board.message_id})
+            return None
+        self.read_players(players, board)
+        self.boards[board.channel_id] = board
+        return board
+
     def load(self):
         try:
             with open(DATA_FILE, "r", encoding="utf-8") as f:
                 data = json.load(f)
         except (OSError, ValueError):
             return
-        players = []
+        migrated = False
         if isinstance(data, dict):
-            players = data.get("players") or []
             alert = data.get("alert")
             if isinstance(alert, dict):
                 try:
@@ -399,48 +480,38 @@ class SiegeBot(discord.Client):
                                   "message_id": int(alert["message_id"])}
                 except (KeyError, ValueError, TypeError):
                     self.alert = None
-            board = data.get("board")
-            if isinstance(board, dict):
-                try:
-                    self.board = {"channel_id": int(board["channel_id"]),
-                                  "message_id": int(board["message_id"])}
-                except (KeyError, ValueError, TypeError):
-                    self.board = None
+            if isinstance(data.get("boards"), list):
+                for item in data["boards"]:
+                    if isinstance(item, dict):
+                        self.add_board(item, item.get("players"))
+            elif isinstance(data.get("board"), dict):
+                # Version with ONE shared board: it becomes the first board.
+                self.add_board(data["board"], data.get("players"))
+                migrated = True
         elif isinstance(data, list):
-            # Old format: one message per player. The first message becomes the shared embed,
-            # the rest are deleted when the bot starts.
-            players = data
+            # Oldest format: one message per player. The first message becomes a board holding
+            # everyone, the rest are deleted when the bot starts.
+            first = None
             for item in data:
                 try:
                     ref = {"channel_id": int(item["channel_id"]), "message_id": int(item["message_id"])}
                 except (KeyError, ValueError, TypeError):
                     continue
-                if self.board is None:
-                    self.board = ref
+                if first is None:
+                    first = self.add_board(ref, data)
                 else:
                     self.legacy.append(ref)
-        for item in players if isinstance(players, list) else []:
-            try:
-                pid = str(uuid.UUID(str(item["profile_id"])))
-                self.tracked[pid] = {
-                    "name": str(item.get("name") or "Tracked player")[:40],
-                    "status": None, "since": time.time(), "checked": None,
-                    "notify": set(),
-                }
-                for user_id in item.get("notify") or []:
-                    try:
-                        self.tracked[pid]["notify"].add(int(user_id))
-                    except (ValueError, TypeError):
-                        pass
-            except (KeyError, ValueError, TypeError):
-                continue
-        if isinstance(data, list):
+            migrated = True
+        if migrated:
             self.save()
 
     def save(self):
-        data = {"board": self.board, "alert": self.alert,
-                "players": [{"profile_id": pid, "name": e["name"], "notify": sorted(e["notify"])}
-                            for pid, e in self.tracked.items()]}
+        data = {"alert": self.alert,
+                "boards": [{"channel_id": b.channel_id, "message_id": b.message_id,
+                            "players": [{"profile_id": pid, "name": p["name"],
+                                         "notify": sorted(p["notify"])}
+                                        for pid, p in b.players.items()]}
+                           for b in self.boards.values()]}
         try:
             with open(DATA_FILE, "w", encoding="utf-8") as f:
                 json.dump(data, f, indent=2)
@@ -466,7 +537,8 @@ class SiegeBot(discord.Client):
             self.synced = True
             for guild in self.guilds:
                 await self.sync_commands(guild)
-            print(sp.stamp() + "  Bot is online. Tracking " + str(len(self.tracked)) + " player(s).")
+            print(sp.stamp() + "  Bot is online. " + str(len(self.boards)) + " board(s), tracking "
+                  + str(len(self.all_pids())) + " player(s).")
             for ref in self.legacy:
                 try:
                     channel = self.get_channel(ref["channel_id"]) or await self.fetch_channel(ref["channel_id"])
@@ -474,22 +546,23 @@ class SiegeBot(discord.Client):
                 except discord.HTTPException:
                     pass  # already gone, or no permission: not a problem
             self.legacy = []
-            await self.render_board(stopped=self.stopped_reason if self.waiting_for_ticket else "", force=True)
+            await self.render_all(force=True)
             if not self.waiting_for_ticket:
                 await self.resolve_alert()
 
     async def on_guild_join(self, guild):
         await self.sync_commands(guild)
 
-    # ---------- the embed ----------
-    async def message_parts(self, stopped=""):
-        """Returns (text, picture bytes or None) for the one shared message."""
+    # ---------- the boards ----------
+    async def message_parts(self, board, stopped=""):
+        """Returns (text, picture bytes or None) for one board's message."""
         rows = []
-        for pid, e in self.tracked.items():
-            kind = classify(e["status"])
-            big, small = activity_lines(e["status"], kind)
-            rows.append({"pid": pid, "name": e["name"], "kind": kind, "big": big, "small": small,
-                         "time": local_time_text(e["since"]) if e["status"] else ""})
+        for pid, p in board.players.items():
+            st = self.status_for(pid)
+            kind = classify(st["status"])
+            big, small = activity_lines(st["status"], kind)
+            rows.append({"pid": pid, "name": p["name"], "kind": kind, "big": big, "small": small,
+                         "time": local_time_text(st["since"]) if st["status"] else ""})
         lines = []
         if stopped:
             lines.append("\u26D4 **Tracking stopped.** " + stopped)
@@ -503,18 +576,18 @@ class SiegeBot(discord.Client):
             png = await asyncio.to_thread(build_board_image, rows, self.avatars)
         return "\n".join(lines)[:1900], png
 
-    def make_view(self):
-        """The row of bell buttons (None when nobody is tracked)."""
-        if not self.tracked:
+    def make_view(self, board):
+        """The row of bell buttons (None when nobody is tracked on this board)."""
+        if not board.players:
             return None
         view = discord.ui.View(timeout=None)
-        for pid, e in list(self.tracked.items())[:MAX_BUTTONS]:
-            view.add_item(NotifyButton(pid, e["name"], len(e["notify"])))
+        for pid, p in list(board.players.items())[:MAX_BUTTONS]:
+            view.add_item(NotifyButton(board, pid, p["name"], len(p["notify"])))
         return view
 
-    async def toggle_notify(self, interaction, pid):
-        entry = self.tracked.get(pid)
-        if not entry:
+    async def toggle_notify(self, interaction, board, pid):
+        entry = board.players.get(pid)
+        if not entry or self.boards.get(board.channel_id) is not board:
             await interaction.response.send_message("That player is not tracked any more.",
                                                     ephemeral=True)
             return
@@ -532,60 +605,68 @@ class SiegeBot(discord.Client):
                      "Press the button again to turn it off.")
         self.save()
         await interaction.response.send_message(reply, ephemeral=True)
-        await self.render_board(stopped=self.stopped_reason if self.waiting_for_ticket else "")
+        await self.render_board(board, stopped=self.stopped_text())
 
-    async def notify_queue(self, entry):
-        """Pings everyone subscribed to this player. The ping deletes itself after 30 seconds."""
-        if not self.board or not entry["notify"]:
+    async def notify_queue(self, board, entry):
+        """Pings everyone subscribed to this player on this board. Deletes itself after 30 seconds."""
+        if not entry["notify"]:
             return
         users = sorted(entry["notify"])
         text = ("\U0001F514 " + " ".join("<@" + str(u) + ">" for u in users)
                 + " **" + entry["name"] + "** is queuing!")
         mentions = discord.AllowedMentions(users=[discord.Object(id=u) for u in users])
         try:
-            channel = self.get_channel(self.board["channel_id"]) or await self.fetch_channel(self.board["channel_id"])
+            channel = self.get_channel(board.channel_id) or await self.fetch_channel(board.channel_id)
             await channel.send(text[:1900], allowed_mentions=mentions,
                                delete_after=NOTIFY_DELETE_AFTER)
         except discord.HTTPException:
             print(sp.stamp() + "  Could not post the queue ping.")
 
-    async def render_board(self, stopped="", force=False):
-        """Edits the one shared message, only when something on it changed. If the message was
+    async def render_board(self, board, stopped="", force=False):
+        """Edits one board's message, only when something on it changed. If the message was
         deleted, posts a fresh one in the same channel."""
-        if not self.board:
+        sig = (stopped, tuple((pid, p["name"], self.status_for(pid)["status"],
+                               int(self.status_for(pid)["since"]), len(p["notify"]))
+                              for pid, p in board.players.items()))
+        if sig == board.render_sig and not force:
             return
-        sig = (stopped, tuple((pid, e["name"], e["status"], int(e["since"]), len(e["notify"]))
-                              for pid, e in self.tracked.items()))
-        if sig == self.render_sig and not force:
-            return
-        text, png = await self.message_parts(stopped)
+        text, png = await self.message_parts(board, stopped)
 
         def files():
             return [discord.File(io.BytesIO(png), filename="status.png")] if png else []
 
-        cid, mid = self.board["channel_id"], self.board["message_id"]
+        cid, mid = board.channel_id, board.message_id
         try:
             channel = self.get_channel(cid) or await self.fetch_channel(cid)
             await channel.get_partial_message(mid).edit(content=text, attachments=files(),
-                                                        embeds=[], view=self.make_view())
-            self.render_sig = sig
+                                                        embeds=[], view=self.make_view(board))
+            board.render_sig = sig
         except discord.NotFound:
             try:
                 channel = self.get_channel(cid) or await self.fetch_channel(cid)
-                message = await channel.send(content=text, files=files(), view=self.make_view())
-                self.board = {"channel_id": message.channel.id, "message_id": message.id}
-                self.render_sig = sig
+                message = await channel.send(content=text, files=files(), view=self.make_view(board))
+                board.message_id = message.id
+                board.render_sig = sig
                 self.save()
-                print(sp.stamp() + "  The status message was deleted, so a new one was posted.")
+                print(sp.stamp() + "  A status message was deleted, so a new one was posted.")
             except discord.HTTPException:
-                print(sp.stamp() + "  The status message or channel is gone. Use /track to "
-                      "post a new one.")
-                self.board = None
-                self.save()
+                print(sp.stamp() + "  A status message or its channel is gone. Removing that board; "
+                      "use /track in the channel to post a new one.")
+                if self.boards.get(cid) is board:
+                    del self.boards[cid]
+                    self.prune_status()
+                    self.save()
         except discord.Forbidden:
-            print(sp.stamp() + "  No permission to edit the status message.")
+            print(sp.stamp() + "  No permission to edit a status message.")
         except discord.HTTPException as e:
-            print(sp.stamp() + "  Could not update the status message (HTTP " + str(e.status) + ").")
+            print(sp.stamp() + "  Could not update a status message (HTTP " + str(e.status) + ").")
+
+    async def render_all(self, stopped=None, force=False):
+        """Refreshes every board (each one only if it changed)."""
+        if stopped is None:
+            stopped = self.stopped_text()
+        for board in list(self.boards.values()):
+            await self.render_board(board, stopped=stopped, force=force)
 
     # ---------- ticket.txt ----------
     def ticket_file_mtime(self):
@@ -644,8 +725,9 @@ class SiegeBot(discord.Client):
 
     # ---------- the "ticket expired" alert ----------
     async def send_alert(self, reason):
-        if self.alert or not self.board:
+        if self.alert or not self.boards:
             return  # already alerted, or there is no channel to post in yet
+        first = next(iter(self.boards.values()))
         user_id = os.environ.get("ALERT_USER_ID", "").strip()
         ping = "<@" + user_id + "> " if user_id.isdigit() else ""
         mentions = (discord.AllowedMentions(users=[discord.Object(id=int(user_id))])
@@ -654,7 +736,7 @@ class SiegeBot(discord.Client):
                 + " Tracking is paused until you put in a new one (on Railway: change "
                 "UBI_AUTHORIZATION and redeploy).")
         try:
-            channel = self.get_channel(self.board["channel_id"]) or await self.fetch_channel(self.board["channel_id"])
+            channel = self.get_channel(first.channel_id) or await self.fetch_channel(first.channel_id)
             message = await channel.send(text[:1900], allowed_mentions=mentions)
         except discord.HTTPException:
             print(sp.stamp() + "  Could not post the ticket alert.")
@@ -680,7 +762,7 @@ class SiegeBot(discord.Client):
         self.stopped_reason = reason
         self.waiting_for_ticket = True
         print(sp.stamp() + "  " + reason + " Waiting for a fresh ticket in ticket.txt.")
-        await self.render_board(stopped=reason + " Paste a fresh ticket into ticket.txt and save it.")
+        await self.render_all(stopped=reason + " Paste a fresh ticket into ticket.txt and save it.")
         await self.send_alert(reason)
 
     async def poll_loop(self):
@@ -707,18 +789,21 @@ class SiegeBot(discord.Client):
                 self.waiting_for_ticket = False
                 self.stopped_reason = ""
                 print(sp.stamp() + "  New ticket found in ticket.txt. Resuming.")
-                await self.render_board()
+                await self.render_all()
                 await self.resolve_alert()
 
             wait_next = self.poll
-            if not self.tracked or self.ubi is None:
+            ids = self.all_pids()      # every player on every board, each one once
+            if not ids or self.ubi is None:
                 continue
             gap = MIN_GAP - (time.time() - self.last_request)
             if gap > 0:
                 await asyncio.sleep(gap)
             self.last_request = time.time()
 
-            ids = list(self.tracked)
+            ids = self.all_pids()      # the boards may have changed while waiting
+            if not ids:
+                continue
             auth, session_id, app_id = self.ubi
             try:
                 payload = await asyncio.to_thread(sp.fetch_query, ids, auth, session_id, app_id,
@@ -750,27 +835,30 @@ class SiegeBot(discord.Client):
             now = time.time()
             started_queue = []
             for pid in ids:
-                entry = self.tracked.get(pid)
-                if not entry:
-                    continue
+                st = self.presence.get(pid)
+                if st is None:
+                    continue  # removed while the request was running
                 status = sp.describe_state(sp.pick_status(payload, pid, sp.SIEGE_SPACE_IDS))
-                if status != entry["status"]:
-                    if (entry["status"] is not None and classify(status) == "queue"
-                            and classify(entry["status"]) != "queue"):
-                        started_queue.append(entry)
-                    entry["status"] = status
-                    entry["since"] = now
-                    print(sp.stamp() + "  " + entry["name"] + ": " + status)
-                entry["checked"] = now
-            await self.render_board()
-            for entry in started_queue:
-                await self.notify_queue(entry)
+                if status != st["status"]:
+                    if (st["status"] is not None and classify(status) == "queue"
+                            and classify(st["status"]) != "queue"):
+                        started_queue.append(pid)
+                    st["status"] = status
+                    st["since"] = now
+                    print(sp.stamp() + "  " + self.name_for(pid) + ": " + status)
+                st["checked"] = now
+            await self.render_all()
+            for pid in started_queue:
+                for board in list(self.boards.values()):
+                    entry = board.players.get(pid)
+                    if entry:
+                        await self.notify_queue(board, entry)
 
 
 client = SiegeBot()
 
 
-# ---------- the slash commands ----------
+# ---------- the slash commands (each one works on the channel you type it in) ----------
 @client.tree.command(name="track", description="Track a Rainbow Six Siege player's status in this channel")
 @app_commands.describe(player="The player's Ubisoft username, or their profile ID (a UUID)",
                        name="Name to show (optional; the username is used if left blank)")
@@ -824,11 +912,25 @@ async def track(interaction: discord.Interaction, player: str, name: Optional[st
             return
         pid, looked_up_name = found
 
-    if pid in client.tracked:
-        await interaction.followup.send("That player is already being tracked.", ephemeral=True)
+    channel_id = interaction.channel.id
+    board = client.boards.get(channel_id)
+    if board and pid in board.players:
+        await interaction.followup.send("That player is already tracked in this channel.",
+                                        ephemeral=True)
+        return
+    if board and len(board.players) >= MAX_BUTTONS:
+        await interaction.followup.send(
+            "This channel's status message is full (" + str(MAX_BUTTONS) + " players, the most "
+            "Discord allows buttons for). Use another channel for more.", ephemeral=True)
         return
 
     display = (name or "").strip()[:40] or looked_up_name[:40]
+    if not display:
+        # Reuse a name already known from another channel before asking Ubisoft.
+        for other in client.boards.values():
+            if pid in other.players:
+                display = other.players[pid]["name"]
+                break
     if not display and client.ubi:
         auth, session_id, app_id = client.ubi
         try:
@@ -838,86 +940,97 @@ async def track(interaction: discord.Interaction, player: str, name: Optional[st
         except (sp.AuthError, sp.RetryLater):
             pass  # not fatal here: fall through to the "Player xxxxxxxx" fallback below
     display = display or ("Player " + pid[:8])
-    client.tracked[pid] = {"name": display, "status": None, "since": time.time(), "checked": None,
-                           "notify": set()}
+    client.ensure_status(pid)
+    entry = {"name": display, "notify": set()}
 
-    if client.board is None:
-        # First player (or the old embed is gone): post the one shared embed in this channel.
+    if board is None:
+        # First player in this channel: post this channel's own status message.
+        new_board = Board(channel_id, 0)
+        new_board.players[pid] = entry
         try:
-            text, png = await client.message_parts()
+            msg_text, png = await client.message_parts(new_board)
             message = await interaction.channel.send(
-                content=text, view=client.make_view(),
+                content=msg_text, view=client.make_view(new_board),
                 files=[discord.File(io.BytesIO(png), filename="status.png")] if png else [])
         except discord.HTTPException:
-            client.tracked.pop(pid, None)
+            client.prune_status()
             await interaction.followup.send(
                 "I could not post here. Check that the bot has View Channel, Send Messages and "
                 "Attach Files in this channel.", ephemeral=True)
             return
-        client.board = {"channel_id": message.channel.id, "message_id": message.id}
-        client.render_sig = None
+        new_board.message_id = message.id
+        client.boards[channel_id] = new_board
         client.save()
         client.wake.set()
         await interaction.followup.send(
-            "Tracking " + display + ". The status will update about every " + str(client.poll)
-            + " seconds.", ephemeral=True)
+            "Tracking " + display + " in this channel. The status will update about every "
+            + str(client.poll) + " seconds.", ephemeral=True)
         return
 
+    board.players[pid] = entry
     client.save()
-    await client.render_board()
+    await client.render_board(board)
     client.wake.set()
     await interaction.followup.send(
-        "Added " + display + " to the status message in <#" + str(client.board["channel_id"]) + ">.",
-        ephemeral=True)
+        "Added " + display + " to the status message in <#" + str(channel_id) + ">.", ephemeral=True)
 
 
-def find_tracked(text):
+def find_tracked(board, text):
+    """Finds a player on one board by profile ID or name."""
+    if board is None:
+        return None
     text = text.strip().lower()
-    for pid, entry in client.tracked.items():
+    for pid, entry in board.players.items():
         if pid == text or entry["name"].lower() == text:
             return pid
     return None
 
 
 async def tracked_name_choices(interaction: discord.Interaction, current: str):
+    board = client.boards.get(interaction.channel_id)
+    if board is None:
+        return []
     current = current.strip().lower()
-    matches = [(pid, e) for pid, e in client.tracked.items() if current in e["name"].lower()]
-    return [app_commands.Choice(name=e["name"][:100], value=pid) for pid, e in matches[:25]]
+    matches = [(pid, p) for pid, p in board.players.items() if current in p["name"].lower()]
+    return [app_commands.Choice(name=p["name"][:100], value=pid) for pid, p in matches[:25]]
 
 
-@client.tree.command(name="untrack", description="Stop tracking a player and remove them from the status")
-@app_commands.describe(player="Pick from the list of currently tracked players")
+@client.tree.command(name="untrack", description="Stop tracking a player in this channel")
+@app_commands.describe(player="Pick from the list of players tracked in this channel")
 @app_commands.autocomplete(player=tracked_name_choices)
 @app_commands.default_permissions(manage_guild=True)
 @app_commands.guild_only()
 async def untrack(interaction: discord.Interaction, player: str):
-    pid = find_tracked(player)
+    board = client.boards.get(interaction.channel_id)
+    pid = find_tracked(board, player)
     if not pid:
-        await interaction.response.send_message("I am not tracking that player. Try /tracking.",
-                                                ephemeral=True)
+        await interaction.response.send_message(
+            "I am not tracking that player in this channel. Try /tracking.", ephemeral=True)
         return
-    entry = client.tracked.pop(pid)
-    if not client.tracked and client.board:
-        # Nobody left: remove the embed message too.
-        board = client.board
-        client.board = None
+    entry = board.players.pop(pid)
+    if not board.players:
+        # Nobody left in this channel: remove this channel's message too.
+        del client.boards[board.channel_id]
         try:
-            channel = client.get_channel(board["channel_id"]) or await client.fetch_channel(board["channel_id"])
-            await channel.get_partial_message(board["message_id"]).delete()
+            channel = client.get_channel(board.channel_id) or await client.fetch_channel(board.channel_id)
+            await channel.get_partial_message(board.message_id).delete()
         except discord.HTTPException:
             pass  # already gone, or no permission: not a problem
+        client.prune_status()
         client.save()
     else:
+        client.prune_status()
         client.save()
-        await client.render_board()
-    await interaction.response.send_message("Stopped tracking " + entry["name"] + ".", ephemeral=True)
+        await client.render_board(board)
+    await interaction.response.send_message("Stopped tracking " + entry["name"] + " in this channel.",
+                                            ephemeral=True)
 
 
 last_match_call = 0.0
 
 
 @client.tree.command(name="match", description="EXPERIMENTAL: try to see who is in the current match")
-@app_commands.describe(player="A tracked player's name, or a profile ID")
+@app_commands.describe(player="A player tracked in this channel, or a profile ID")
 @app_commands.autocomplete(player=tracked_name_choices)
 @app_commands.default_permissions(manage_guild=True)
 @app_commands.guild_only()
@@ -927,13 +1040,13 @@ async def match(interaction: discord.Interaction, player: str):
         await interaction.response.send_message(
             "No working ticket right now. " + (client.stopped_reason or ""), ephemeral=True)
         return
-    pid = find_tracked(player)
+    pid = find_tracked(client.boards.get(interaction.channel_id), player)
     if not pid:
         try:
             pid = str(uuid.UUID(player.strip()))
         except ValueError:
             await interaction.response.send_message(
-                "That's not a tracked name or a profile ID.", ephemeral=True)
+                "That's not a name tracked in this channel or a profile ID.", ephemeral=True)
             return
     now = time.time()
     if now - last_match_call < MIN_GAP:
@@ -965,11 +1078,11 @@ async def match(interaction: discord.Interaction, player: str):
              "guess, not a confirmed roster."]
     if guesses:
         seen = set()
-        for name, pid_found in guesses:
+        for gname, pid_found in guesses:
             if pid_found in seen:
                 continue
             seen.add(pid_found)
-            lines.append("- " + name)
+            lines.append("- " + gname)
     else:
         lines.append("No player names were recognized in the reply (may still be in there "
                      "under different field names -- see the attached file).")
@@ -984,17 +1097,17 @@ async def match(interaction: discord.Interaction, player: str):
         await interaction.followup.send("\n".join(lines)[:1900], ephemeral=True)
 
 
-@client.tree.command(name="tracking", description="List the players being tracked")
+@client.tree.command(name="tracking", description="List the players tracked in this channel")
 @app_commands.default_permissions(manage_guild=True)
 @app_commands.guild_only()
 async def tracking(interaction: discord.Interaction):
-    if not client.tracked:
-        await interaction.response.send_message("Nothing is being tracked.", ephemeral=True)
+    board = client.boards.get(interaction.channel_id)
+    if board is None or not board.players:
+        await interaction.response.send_message("Nothing is being tracked in this channel.",
+                                                ephemeral=True)
         return
-    lines = [e["name"] for e in client.tracked.values()]
-    text = "\n".join(lines)
-    if client.board:
-        text += "\n\nShown in one message in <#" + str(client.board["channel_id"]) + ">."
+    text = "\n".join(p["name"] for p in board.players.values())
+    text += "\n\nShown in one message in <#" + str(board.channel_id) + ">."
     if client.stopped_reason:
         text += "\n\nTracking is stopped: " + client.stopped_reason
     await interaction.response.send_message(text[:1900], ephemeral=True)
