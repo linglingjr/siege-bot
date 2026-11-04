@@ -20,11 +20,11 @@ printed, and never saved in tracked.json.
 Settings come from environment variables set in run_bot.bat:
     UBI_AUTHORIZATION   used ONLY to create ticket.txt the first time (see above)
     DISCORD_BOT_TOKEN   your bot's token (it is a password; never share it)
-    POLL_SECONDS        optional (default 45, never lower than 30)
+    POLL_SECONDS        optional (default 25, never lower than 25)
     UBI_PLATFORM_APP_ID optional (sent as x-platform-appid, same as siege_presence.py)
 
 This file needs siege_presence.py in the same folder. It sends ONE Ubisoft request per round for
-all tracked players, never more often than every 30 seconds, and waits (no repeated retrying) on
+all tracked players, never more often than every 25 seconds, and waits (no repeated retrying) on
 401/403 until ticket.txt is updated. The list of tracked players is saved in tracked.json (no
 ticket or token inside it). The script never prints the ticket or the bot token.
 """
@@ -44,7 +44,7 @@ from discord import app_commands
 import siege_presence as sp
 
 MAX_TRACKED = 5   # keeps the Ubisoft request small and the channel tidy
-MIN_GAP = 30      # seconds between Ubisoft requests, never lower
+MIN_GAP = 25      # seconds between Ubisoft requests, never lower
 FOLDER = os.path.dirname(os.path.abspath(__file__))
 # DATA_DIR is where ticket.txt and tracked.json live. Locally this is just the script's own
 # folder. On a host like Railway, set DATA_DIR to a mounted volume's path so both files survive
@@ -127,7 +127,7 @@ class SiegeBot(discord.Client):
         self.stopped_reason = ""   # set when Ubisoft refuses; cleared once ticket.txt changes
         self.waiting_for_ticket = False
         self.wake = None
-        self.poll = 45
+        self.poll = 25
         self.query_text = sp.GUESSED_QUERY
         self.ubi = None            # (auth, session id, app id)
         self.ticket_mtime = 0.0
@@ -650,9 +650,9 @@ def main():
         with open(query_file, "r", encoding="utf-8") as f:
             client.query_text = f.read()
     try:
-        client.poll = max(MIN_GAP, int(os.environ.get("POLL_SECONDS", "45")))
+        client.poll = max(MIN_GAP, int(os.environ.get("POLL_SECONDS", "25")))
     except ValueError:
-        client.poll = 45
+        client.poll = 25
 
     try:
         client.run(token)
