@@ -58,7 +58,7 @@ class SiegeBot(discord.Client):
         self.stopped_reason = ""   # set when Ubisoft refuses; cleared once ticket.txt changes
         self.waiting_for_ticket = False
         self.wake = None
-        self.poll = 45
+        self.poll = 25
         self.query_text = sp.GUESSED_QUERY
         self.ubi = None            # (auth, session id, app id)
         self.ticket_mtime = 0.0
