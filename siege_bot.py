@@ -53,6 +53,8 @@ from discord import app_commands
 import siege_presence as sp
 
 MAX_TRACKED = 5   # keeps the Ubisoft request small and the channel tidy
+# UNTESTED guess: Ubisoft's public profile picture address. If it is wrong, Discord simply shows no picture.
+AVATAR_URL = "https://ubisoft-avatars.akamaized.net/{pid}/default_146_146.png"
 NOTIFY_DELETE_AFTER = 30   # seconds before a queue ping deletes itself
 MAX_NOTIFY = 20           # people who can subscribe to one player
 MIN_GAP = 25      # seconds between Ubisoft requests, never lower
@@ -301,22 +303,28 @@ class SiegeBot(discord.Client):
         await self.sync_commands(guild)
 
     # ---------- the embed ----------
-    def make_embed(self, stopped=""):
+    def make_embeds(self, stopped=""):
+        """One header card plus one small card per player (their picture sits left of the name).
+        They all live in the same single message."""
         entries = list(self.tracked.values())
+        pids = list(self.tracked.keys())
         kinds = [classify(e["status"]) for e in entries]
+        colours = {"match": 0xE74C3C, "queue": 0xF39C12, "lobby": 0x2ECC71,
+                   "unknown": 0x95A5A6, "wait": 0x95A5A6}
         if stopped:
-            colour = discord.Colour(0x7F8C8D)
+            head_colour = 0x7F8C8D
         elif "match" in kinds:
-            colour = discord.Colour(0xE74C3C)
+            head_colour = 0xE74C3C
         elif "queue" in kinds:
-            colour = discord.Colour(0xF39C12)
+            head_colour = 0xF39C12
         elif "lobby" in kinds:
-            colour = discord.Colour(0x2ECC71)
+            head_colour = 0x2ECC71
         elif entries:
-            colour = discord.Colour(0x95A5A6)
+            head_colour = 0x95A5A6
         else:
-            colour = discord.Colour(0x5865F2)
-        embed = discord.Embed(title="\U0001F3AE  Rainbow Six Siege  \u00B7  Live Status", colour=colour)
+            head_colour = 0x5865F2
+        head = discord.Embed(title="\U0001F3AE  Rainbow Six Siege  \u00B7  Live Status",
+                             colour=discord.Colour(head_colour))
 
         lines = []
         summary = []
@@ -330,10 +338,13 @@ class SiegeBot(discord.Client):
             lines.append("Nobody is being tracked. Use /track to add someone.")
         if "unknown" in kinds:
             lines.append("*Unknown does not mean offline. Privacy settings can hide status.*")
+        if stopped:
+            lines.append("\u26D4 **Tracking stopped.** " + stopped)
         if lines:
-            embed.description = "\n".join(lines)[:4000]
+            head.description = "\n".join(lines)[:4000]
+        embeds = [head]
 
-        for e, kind in zip(entries, kinds):
+        for pid, e, kind in zip(pids, entries, kinds):
             status = e["status"]
             if not status:
                 value = "Waiting for the first check..."
@@ -346,15 +357,17 @@ class SiegeBot(discord.Client):
                     value += "\n" + bar
             if status:
                 value += "\n\u23F1  since <t:%d:R>" % int(e["since"])
-            embed.add_field(name=STATE_EMOJI[kind] + "  " + e["name"][:200],
-                            value=value[:1024], inline=False)
-        if stopped:
-            embed.add_field(name="\u26D4  Tracking stopped", value=stopped[:1000], inline=False)
+            card = discord.Embed(description=value[:4000], colour=discord.Colour(colours[kind]))
+            card.set_author(name=STATE_EMOJI[kind] + "  " + e["name"][:200],
+                            icon_url=AVATAR_URL.format(pid=pid))
+            embeds.append(card)
+
+        last = embeds[-1]
         checked = [e["checked"] for e in entries if e["checked"]]
         if checked:
-            embed.timestamp = datetime.fromtimestamp(max(checked), tz=timezone.utc)
-        embed.set_footer(text="Updates about every " + str(self.poll) + "s  \u00B7  Last checked")
-        return embed
+            last.timestamp = datetime.fromtimestamp(max(checked), tz=timezone.utc)
+        last.set_footer(text="Updates about every " + str(self.poll) + "s  \u00B7  Last checked")
+        return embeds
 
     def make_view(self):
         """The row of bell buttons (None when nobody is tracked)."""
@@ -406,15 +419,15 @@ class SiegeBot(discord.Client):
         """Edits the one shared embed. If its message was deleted, posts a fresh one there."""
         if not self.board:
             return
-        embed = self.make_embed(stopped)
+        embeds = self.make_embeds(stopped)
         cid, mid = self.board["channel_id"], self.board["message_id"]
         try:
             channel = self.get_channel(cid) or await self.fetch_channel(cid)
-            await channel.get_partial_message(mid).edit(embed=embed, view=self.make_view())
+            await channel.get_partial_message(mid).edit(embeds=embeds, view=self.make_view())
         except discord.NotFound:
             try:
                 channel = self.get_channel(cid) or await self.fetch_channel(cid)
-                message = await channel.send(embed=embed, view=self.make_view())
+                message = await channel.send(embeds=embeds, view=self.make_view())
                 self.board = {"channel_id": message.channel.id, "message_id": message.id}
                 self.save()
                 print(sp.stamp() + "  The embed was deleted, so a new one was posted.")
@@ -689,7 +702,7 @@ async def track(interaction: discord.Interaction, player: str, name: Optional[st
     if client.board is None:
         # First player (or the old embed is gone): post the one shared embed in this channel.
         try:
-            message = await interaction.channel.send(embed=client.make_embed(), view=client.make_view())
+            message = await interaction.channel.send(embeds=client.make_embeds(), view=client.make_view())
         except discord.HTTPException:
             client.tracked.pop(pid, None)
             await interaction.followup.send(
