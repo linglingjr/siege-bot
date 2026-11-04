@@ -145,7 +145,7 @@ def classify(status):
         return "unknown"
     if low.startswith("in lobby") or "menu" in low or low.startswith("in lobby"):
         return "lobby"
-    if "queu" in low or "searching" in low or "matchmaking" in low:
+    if "queu" in low or "looking for" in low or "searching" in low or "matchmaking" in low:
         return "queue"
     return "match"
 
