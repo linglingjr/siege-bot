@@ -1,0 +1,411 @@
+"""Siege presence Discord bot (slash commands).
+
+Type these in a server channel:
+    /track profile_id [name]  -> posts one embed in this channel and keeps editing it
+    /untrack player           -> stops tracking (profile ID or name) and deletes that embed
+    /tracking                 -> lists what is being tracked
+
+The ticket lives in ticket.txt, next to this script, not in run_bot.bat. The first time you run
+this, if ticket.txt does not exist yet, it is created from UBI_AUTHORIZATION in run_bot.bat (if
+set). After that, ticket.txt is what the bot reads. When Ubisoft refuses the ticket (401/403),
+every tracked embed shows "Ticket expired" and the bot waits; paste a fresh ticket into ticket.txt
+(replace the whole line, keep the "Ubi_v1 t=" start) and save, and tracking resumes on its own
+within about 10 seconds, with no restart. The ticket is never sent anywhere but Ubisoft, never
+printed, and never saved in tracked.json.
+
+Settings come from environment variables set in run_bot.bat:
+    UBI_AUTHORIZATION   used ONLY to create ticket.txt the first time (see above)
+    DISCORD_BOT_TOKEN   your bot's token (it is a password; never share it)
+    POLL_SECONDS        optional (default 45, never lower than 30)
+    UBI_PLATFORM_APP_ID optional (sent as x-platform-appid, same as siege_presence.py)
+
+This file needs siege_presence.py in the same folder. It sends ONE Ubisoft request per round for
+all tracked players, never more often than every 30 seconds, and waits (no repeated retrying) on
+401/403 until ticket.txt is updated. The list of tracked players is saved in tracked.json (no
+ticket or token inside it). The script never prints the ticket or the bot token.
+"""
+import asyncio
+import json
+import os
+import sys
+import time
+import uuid
+from datetime import datetime, timezone
+from typing import Optional
+
+import discord
+from discord import app_commands
+
+import siege_presence as sp
+
+MAX_TRACKED = 5   # keeps the Ubisoft request small and the channel tidy
+MIN_GAP = 30      # seconds between Ubisoft requests, never lower
+FOLDER = os.path.dirname(os.path.abspath(__file__))
+DATA_FILE = os.path.join(FOLDER, "tracked.json")
+TICKET_FILE = os.path.join(FOLDER, "ticket.txt")
+TICKET_CHECK_GAP = 10  # seconds between checks of ticket.txt while waiting for a fresh one
+
+
+class SiegeBot(discord.Client):
+    def __init__(self):
+        super().__init__(intents=discord.Intents.default())  # no privileged intents needed
+        self.tree = app_commands.CommandTree(self)
+        self.tracked = {}          # profile id -> info about that player's embed
+        self.stopped_reason = ""   # set when Ubisoft refuses; cleared once ticket.txt changes
+        self.waiting_for_ticket = False
+        self.wake = None
+        self.poll = 45
+        self.query_text = sp.GUESSED_QUERY
+        self.ubi = None            # (auth, session id, app id)
+        self.ticket_mtime = 0.0
+        self.last_request = 0.0
+        self.synced = False
+
+    # ---------- saving ----------
+    def load(self):
+        try:
+            with open(DATA_FILE, "r", encoding="utf-8") as f:
+                data = json.load(f)
+        except (OSError, ValueError):
+            return
+        for item in data if isinstance(data, list) else []:
+            try:
+                pid = str(uuid.UUID(str(item["profile_id"])))
+                self.tracked[pid] = {
+                    "name": str(item.get("name") or "Tracked player")[:40],
+                    "channel_id": int(item["channel_id"]),
+                    "message_id": int(item["message_id"]),
+                    "status": None, "since": time.time(), "checked": None,
+                }
+            except (KeyError, ValueError, TypeError):
+                continue
+
+    def save(self):
+        data = [{"profile_id": pid, "name": e["name"], "channel_id": e["channel_id"],
+                 "message_id": e["message_id"]} for pid, e in self.tracked.items()]
+        try:
+            with open(DATA_FILE, "w", encoding="utf-8") as f:
+                json.dump(data, f, indent=2)
+        except OSError:
+            print(sp.stamp() + "  Could not save tracked.json (the list will be lost on restart).")
+
+    # ---------- start up ----------
+    async def setup_hook(self):
+        self.wake = asyncio.Event()
+        self.load()
+        asyncio.create_task(self.poll_loop())
+
+    async def sync_commands(self, guild):
+        self.tree.copy_global_to(guild=guild)
+        try:
+            await self.tree.sync(guild=guild)
+        except discord.HTTPException as e:
+            print(sp.stamp() + "  Could not register the commands in a server (HTTP "
+                  + str(e.status) + ").")
+
+    async def on_ready(self):
+        if not self.synced:
+            self.synced = True
+            for guild in self.guilds:
+                await self.sync_commands(guild)
+            print(sp.stamp() + "  Bot is online. Tracking " + str(len(self.tracked)) + " player(s).")
+
+    async def on_guild_join(self, guild):
+        await self.sync_commands(guild)
+
+    # ---------- the embed ----------
+    def make_embed(self, entry, stopped=""):
+        status = entry["status"] or "Waiting for the first check..."
+        low = status.lower()
+        if stopped:
+            colour = discord.Colour.dark_grey()
+        elif low.startswith("queuing"):
+            colour = discord.Colour.orange()
+        elif low.startswith("in lobby"):
+            colour = discord.Colour.green()
+        elif low.startswith("in "):
+            colour = discord.Colour.red()
+        elif low.startswith("unknown") or low.startswith("waiting"):
+            colour = discord.Colour.light_grey()
+        else:
+            colour = discord.Colour.blurple()
+        embed = discord.Embed(title=entry["name"], description=status[:4000], colour=colour)
+        if entry["status"]:
+            embed.add_field(name="Last change", value="<t:%d:R>" % int(entry["since"]))
+        if low.startswith("unknown"):
+            embed.add_field(name="Note", inline=False,
+                            value="Unknown does not mean offline. Privacy settings can hide status.")
+        if stopped:
+            embed.add_field(name="Tracking stopped", value=stopped[:1000], inline=False)
+        if entry["checked"]:
+            embed.timestamp = datetime.fromtimestamp(entry["checked"], tz=timezone.utc)
+            embed.set_footer(text="Last checked")
+        return embed
+
+    async def render(self, pid, stopped=""):
+        entry = self.tracked.get(pid)
+        if not entry:
+            return
+        try:
+            channel = self.get_channel(entry["channel_id"]) or await self.fetch_channel(entry["channel_id"])
+            await channel.get_partial_message(entry["message_id"]).edit(embed=self.make_embed(entry, stopped))
+        except discord.NotFound:
+            print(sp.stamp() + "  The message or channel for " + entry["name"]
+                  + " was deleted, so it is no longer tracked.")
+            self.tracked.pop(pid, None)
+            self.save()
+        except discord.Forbidden:
+            print(sp.stamp() + "  No permission to edit the message for " + entry["name"] + ".")
+        except discord.HTTPException as e:
+            print(sp.stamp() + "  Could not update the message for " + entry["name"]
+                  + " (HTTP " + str(e.status) + ").")
+
+    # ---------- ticket.txt ----------
+    def ticket_file_mtime(self):
+        try:
+            return os.path.getmtime(TICKET_FILE)
+        except OSError:
+            return 0.0
+
+    def read_ticket(self):
+        """Reads ticket.txt and returns (auth, session_id, app_id), or None if it is empty,
+        still the placeholder, or unreadable. Never prints the ticket."""
+        try:
+            with open(TICKET_FILE, "r", encoding="utf-8") as f:
+                auth = f.read().strip()
+        except OSError:
+            return None
+        if not auth or "PASTE_TICKET_HERE" in auth or not auth.startswith("Ubi_v1 t="):
+            return None
+        info = sp.ticket_info(auth)
+        session_id = str(info.get("sid") or "")
+        app_id = str(info.get("aid") or "")
+        if not session_id or not app_id:
+            return None
+        return auth, session_id, app_id
+
+    def ensure_ticket_file(self, seed_auth):
+        if os.path.exists(TICKET_FILE):
+            return
+        try:
+            with open(TICKET_FILE, "w", encoding="utf-8") as f:
+                f.write(seed_auth or "Ubi_v1 t=PASTE_TICKET_HERE")
+        except OSError:
+            print(sp.stamp() + "  Could not create ticket.txt. Create it by hand next to siege_bot.py.")
+
+    # ---------- the Ubisoft polling ----------
+    async def stop_all(self, reason):
+        self.stopped_reason = reason
+        self.waiting_for_ticket = True
+        print(sp.stamp() + "  " + reason + " Waiting for a fresh ticket in ticket.txt.")
+        for pid in list(self.tracked):
+            await self.render(pid, stopped=reason + " Paste a fresh ticket into ticket.txt and save it.")
+
+    async def poll_loop(self):
+        await self.wait_until_ready()
+        wait_next = 1
+        fail_wait = self.poll
+        while True:
+            try:
+                await asyncio.wait_for(self.wake.wait(), timeout=wait_next)
+            except asyncio.TimeoutError:
+                pass
+            self.wake.clear()
+
+            if self.waiting_for_ticket:
+                wait_next = TICKET_CHECK_GAP
+                mtime = self.ticket_file_mtime()
+                if mtime <= self.ticket_mtime:
+                    continue  # ticket.txt has not changed yet
+                self.ticket_mtime = mtime
+                fresh = self.read_ticket()
+                if not fresh:
+                    continue  # changed but still empty/placeholder/unreadable
+                self.ubi = fresh
+                self.waiting_for_ticket = False
+                self.stopped_reason = ""
+                print(sp.stamp() + "  New ticket found in ticket.txt. Resuming.")
+
+            wait_next = self.poll
+            if not self.tracked or self.ubi is None:
+                continue
+            gap = MIN_GAP - (time.time() - self.last_request)
+            if gap > 0:
+                await asyncio.sleep(gap)
+            self.last_request = time.time()
+
+            ids = list(self.tracked)
+            auth, session_id, app_id = self.ubi
+            try:
+                payload = await asyncio.to_thread(sp.fetch_query, ids, auth, session_id, app_id,
+                                                  self.query_text)
+            except sp.AuthError:
+                await self.stop_all("Ubisoft refused the ticket (401/403). It may have expired.")
+                continue
+            except SystemExit:
+                await self.stop_all("Ubisoft's filter blocked the request.")
+                continue
+            except RuntimeError as e:
+                print(sp.stamp() + "  Unexpected reply from Ubisoft (" + str(e)[:80]
+                      + "). Will try again next round.")
+                continue
+            except sp.RetryLater as e:
+                wait_next = e.wait or fail_wait
+                fail_wait = min(fail_wait * 2, 600)
+                print(sp.stamp() + "  Ubisoft is busy or unreachable. Trying again in "
+                      + str(wait_next) + "s.")
+                continue
+            fail_wait = self.poll
+
+            problem = sp.graphql_error(payload)
+            if problem:
+                print(sp.stamp() + "  Ubisoft rejected the query (" + problem[:100]
+                      + "). Will try again next round.")
+                continue
+
+            now = time.time()
+            for pid in ids:
+                entry = self.tracked.get(pid)
+                if not entry:
+                    continue
+                status = sp.describe_state(sp.pick_status(payload, pid, sp.SIEGE_SPACE_IDS))
+                if status != entry["status"]:
+                    entry["status"] = status
+                    entry["since"] = now
+                    print(sp.stamp() + "  " + entry["name"] + ": " + status)
+                entry["checked"] = now
+                await self.render(pid)
+
+
+client = SiegeBot()
+
+
+# ---------- the slash commands ----------
+@client.tree.command(name="track", description="Track a Rainbow Six Siege player's status in this channel")
+@app_commands.describe(profile_id="The player's Ubisoft profile ID (a UUID)",
+                       name="Name to show on the embed (optional)")
+@app_commands.default_permissions(manage_guild=True)
+@app_commands.guild_only()
+async def track(interaction: discord.Interaction, profile_id: str, name: Optional[str] = None):
+    try:
+        pid = str(uuid.UUID(profile_id.strip()))
+    except ValueError:
+        await interaction.response.send_message(
+            "That does not look like a profile ID. It should look like "
+            "3454fe33-296a-4a32-b308-cef6957b99e0.", ephemeral=True)
+        return
+    if client.stopped_reason:
+        await interaction.response.send_message(
+            "Tracking is paused: " + client.stopped_reason
+            + " Paste a fresh ticket into ticket.txt and save it; this will start working on its own.",
+            ephemeral=True)
+        return
+    if pid in client.tracked:
+        await interaction.response.send_message("That player is already being tracked.", ephemeral=True)
+        return
+    if len(client.tracked) >= MAX_TRACKED:
+        await interaction.response.send_message(
+            "The limit is " + str(MAX_TRACKED) + " tracked players. Use /untrack first.", ephemeral=True)
+        return
+    if interaction.channel is None:
+        await interaction.response.send_message("I cannot see this channel.", ephemeral=True)
+        return
+
+    await interaction.response.defer(ephemeral=True)
+    display = (name or "").strip()[:40] or ("Player " + pid[:8])
+    entry = {"name": display, "channel_id": 0, "message_id": 0,
+             "status": None, "since": time.time(), "checked": None}
+    try:
+        message = await interaction.channel.send(embed=client.make_embed(entry))
+    except discord.HTTPException:
+        await interaction.followup.send(
+            "I could not post here. Check that the bot has View Channel, Send Messages and "
+            "Embed Links in this channel.", ephemeral=True)
+        return
+    entry["channel_id"] = message.channel.id
+    entry["message_id"] = message.id
+    client.tracked[pid] = entry
+    client.save()
+    client.wake.set()
+    await interaction.followup.send(
+        "Tracking " + display + ". The embed will update about every " + str(client.poll)
+        + " seconds.", ephemeral=True)
+
+
+def find_tracked(text):
+    text = text.strip().lower()
+    for pid, entry in client.tracked.items():
+        if pid == text or entry["name"].lower() == text:
+            return pid
+    return None
+
+
+@client.tree.command(name="untrack", description="Stop tracking a player and delete their embed")
+@app_commands.describe(player="The player's profile ID or the name you gave")
+@app_commands.default_permissions(manage_guild=True)
+@app_commands.guild_only()
+async def untrack(interaction: discord.Interaction, player: str):
+    pid = find_tracked(player)
+    if not pid:
+        await interaction.response.send_message("I am not tracking that player. Try /tracking.",
+                                                ephemeral=True)
+        return
+    entry = client.tracked.pop(pid)
+    client.save()
+    try:
+        channel = client.get_channel(entry["channel_id"]) or await client.fetch_channel(entry["channel_id"])
+        await channel.get_partial_message(entry["message_id"]).delete()
+    except discord.HTTPException:
+        pass  # already gone, or no permission: not a problem
+    await interaction.response.send_message("Stopped tracking " + entry["name"] + ".", ephemeral=True)
+
+
+@client.tree.command(name="tracking", description="List the players being tracked")
+@app_commands.default_permissions(manage_guild=True)
+@app_commands.guild_only()
+async def tracking(interaction: discord.Interaction):
+    if not client.tracked:
+        await interaction.response.send_message("Nothing is being tracked.", ephemeral=True)
+        return
+    lines = ["%s in <#%d>" % (e["name"], e["channel_id"]) for e in client.tracked.values()]
+    text = "\n".join(lines)
+    if client.stopped_reason:
+        text += "\n\nTracking is stopped: " + client.stopped_reason
+    await interaction.response.send_message(text[:1900], ephemeral=True)
+
+
+def main():
+    token = os.environ.get("DISCORD_BOT_TOKEN", "").strip()
+    if not token:
+        sys.exit("Missing setting: DISCORD_BOT_TOKEN (check run_bot.bat)")
+
+    client.ensure_ticket_file(os.environ.get("UBI_AUTHORIZATION", "").strip())
+    client.ticket_mtime = client.ticket_file_mtime()
+    fresh = client.read_ticket()
+    if fresh:
+        client.ubi = fresh
+        print(sp.stamp() + "  Using the ticket from ticket.txt.")
+    else:
+        client.waiting_for_ticket = True
+        client.stopped_reason = "No ticket yet."
+        print(sp.stamp() + "  ticket.txt is empty or still a placeholder. Paste a fresh ticket "
+              "into it (keep the \"Ubi_v1 t=\" start) and save it; tracking will start on its own.")
+
+    query_file = os.path.join(FOLDER, "query.txt")
+    if os.path.exists(query_file):
+        with open(query_file, "r", encoding="utf-8") as f:
+            client.query_text = f.read()
+    try:
+        client.poll = max(MIN_GAP, int(os.environ.get("POLL_SECONDS", "45")))
+    except ValueError:
+        client.poll = 45
+
+    try:
+        client.run(token)
+    except discord.LoginFailure:
+        sys.exit("Discord refused the bot token. Check DISCORD_BOT_TOKEN in run_bot.bat "
+                 "(or click Reset Token on the Bot tab and copy the new one).")
+
+
+if __name__ == "__main__":
+    main()
