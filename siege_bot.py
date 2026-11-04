@@ -66,6 +66,7 @@ FOLDER = os.path.dirname(os.path.abspath(__file__))
 DATA_DIR = os.environ.get("DATA_DIR", "").strip() or FOLDER
 DATA_FILE = os.path.join(DATA_DIR, "tracked.json")
 TICKET_FILE = os.path.join(DATA_DIR, "ticket.txt")
+USER_OWN_PROFILE = os.environ.get("UBI_OWN_PROFILE_ID", "").strip()
 SEED_FILE = os.path.join(DATA_DIR, "ticket_seed.txt")  # fingerprint (not the ticket) of the last UBI_AUTHORIZATION used
 TICKET_CHECK_GAP = 10  # seconds between checks of ticket.txt while waiting for a fresh one
 
@@ -483,6 +484,26 @@ class SiegeBot(discord.Client):
         except discord.HTTPException as e:
             print(sp.stamp() + "  Could not update the embed (HTTP " + str(e.status) + ").")
 
+    def note_ticket(self, auth):
+        """Prints which field NAMES the ticket has (never the values). If the ticket names the
+        account's own profile ID, uses it for the rank lookup's profile header (a guess that may
+        help Ubisoft accept the rank route). A UBI_OWN_PROFILE_ID you set yourself always wins."""
+        info = sp.ticket_info(auth)
+        used = "no"
+        if USER_OWN_PROFILE:
+            used = "yes (from UBI_OWN_PROFILE_ID)"
+        else:
+            os.environ.pop("UBI_OWN_PROFILE_ID", None)
+            for key in ("pid", "sub", "uid", "profileId", "profile_id"):
+                try:
+                    os.environ["UBI_OWN_PROFILE_ID"] = str(uuid.UUID(str(info.get(key) or "")))
+                    used = "yes (from the ticket)"
+                    break
+                except ValueError:
+                    continue
+        print(sp.stamp() + "  Ticket fields: " + (", ".join(sorted(str(k) for k in info)) or "none")
+              + ". Own profile ID for rank lookups: " + used + ".")
+
     # ---------- ticket.txt ----------
     def ticket_file_mtime(self):
         try:
@@ -625,6 +646,8 @@ class SiegeBot(discord.Client):
                 if not fresh:
                     continue  # changed but still empty/placeholder/unreadable
                 self.ubi = fresh
+                self.note_ticket(fresh[0])
+                self.rank_off_until = 0.0
                 self.waiting_for_ticket = False
                 self.stopped_reason = ""
                 print(sp.stamp() + "  New ticket found in ticket.txt. Resuming.")
@@ -933,6 +956,7 @@ def main():
     if fresh:
         client.ubi = fresh
         print(sp.stamp() + "  Using the ticket from ticket.txt.")
+        client.note_ticket(fresh[0])
     else:
         client.waiting_for_ticket = True
         client.stopped_reason = "No ticket yet."
