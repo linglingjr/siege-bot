@@ -1,6 +1,7 @@
 """Siege presence Discord bot (slash commands).
 
-Under the embed there is one button per tracked player ("\U0001F514 Name"). Anyone can press it to be
+Everything is shown as ONE picture in ONE message (a dark table with each player's profile
+picture, name, state and activity). Under the picture there is one button per tracked player ("\U0001F514 Name"). Anyone can press it to be
 pinged when that player starts queuing (press again to turn it off). The ping is posted in the
 embed's channel and deletes itself after 30 seconds.
 
@@ -37,9 +38,9 @@ ticket or token inside it). The script never prints the ticket or the bot token.
 """
 import asyncio
 import hashlib
+import io
 import json
 import os
-import re
 import sys
 import time
 import uuid
@@ -49,13 +50,13 @@ from typing import Optional
 import discord
 import requests
 from discord import app_commands
+from PIL import Image, ImageDraw, ImageFont
 
 import siege_presence as sp
 
 MAX_TRACKED = 5   # keeps the Ubisoft request small and the channel tidy
 # UNTESTED guess: Ubisoft's public profile picture address. If it is wrong, Discord simply shows no picture.
 AVATAR_URL = "https://ubisoft-avatars.akamaized.net/{pid}/default_146_146.png"
-RANK_REFRESH = 600          # seconds between rank/stat lookups per player (they change slowly)
 NOTIFY_DELETE_AFTER = 30   # seconds before a queue ping deletes itself
 MAX_NOTIFY = 20           # people who can subscribe to one player
 MIN_GAP = 25      # seconds between Ubisoft requests, never lower
@@ -66,7 +67,6 @@ FOLDER = os.path.dirname(os.path.abspath(__file__))
 DATA_DIR = os.environ.get("DATA_DIR", "").strip() or FOLDER
 DATA_FILE = os.path.join(DATA_DIR, "tracked.json")
 TICKET_FILE = os.path.join(DATA_DIR, "ticket.txt")
-USER_OWN_PROFILE = os.environ.get("UBI_OWN_PROFILE_ID", "").strip()
 SEED_FILE = os.path.join(DATA_DIR, "ticket_seed.txt")  # fingerprint (not the ticket) of the last UBI_AUTHORIZATION used
 TICKET_CHECK_GAP = 10  # seconds between checks of ticket.txt while waiting for a fresh one
 
@@ -133,11 +133,6 @@ def lookup_profile_by_name(name, auth, session_id, app_id):
     return pid, str(chosen.get("nameOnPlatform") or name).strip()
 
 
-STATE_EMOJI = {"match": "\U0001F534", "queue": "\U0001F7E0", "lobby": "\U0001F7E2",
-               "unknown": "\u26AB", "wait": "\u23F3"}
-ROUND_RE = re.compile(r"round\s*(\d+)\s*/\s*(\d+)", re.IGNORECASE)
-
-
 def classify(status):
     """Sorts Ubisoft's activity text into match / queue / lobby / unknown / wait."""
     low = (status or "").lower()
@@ -145,69 +140,147 @@ def classify(status):
         return "wait"
     if low.startswith("unknown"):
         return "unknown"
-    if low.startswith("in lobby") or "menu" in low or low.startswith("in lobby"):
+    if low.startswith("in lobby") or "menu" in low:
         return "lobby"
     if "queu" in low or "looking for" in low or "searching" in low or "matchmaking" in low:
         return "queue"
     return "match"
 
 
-def progress_bar(text):
-    """'Ranked - Round 3/6' -> '\u25B0\u25B0\u25B0\u25B1\u25B1\u25B1', or '' if there is no round number."""
-    found = ROUND_RE.search(text or "")
-    if not found:
-        return ""
-    now, total = int(found.group(1)), int(found.group(2))
-    if total <= 0 or total > 20:
-        return ""
-    now = min(max(now, 0), total)
-    return "\u25B0" * now + "\u25B1" * (total - now)
+# ---------- the status picture ----------
+IMG_W = 820
+HEAD_H = 60
+ROW_H = 134
+AVATAR_SIZE = 84
+ACT_X = 410
+BG = (19, 25, 35)
+ROW_BG = (24, 31, 44)
+HEAD_COLOUR = (176, 158, 226)
+WHITE = (240, 243, 248)
+SOFT = (200, 206, 218)
+GREY = (140, 148, 164)
+STATE_COLOUR = {"match": (61, 214, 140), "queue": (243, 156, 18), "lobby": (88, 166, 255),
+                "unknown": (140, 148, 164), "wait": (140, 148, 164)}
+STATE_LABEL = {"match": "in match", "queue": "queuing", "lobby": "in lobby",
+               "unknown": "unknown", "wait": "waiting"}
+FONT_FILES = {
+    False: ("/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+            "/usr/share/fonts/dejavu/DejaVuSans.ttf", "DejaVuSans.ttf", "arial.ttf"),
+    True: ("/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
+           "/usr/share/fonts/dejavu/DejaVuSans-Bold.ttf", "DejaVuSans-Bold.ttf", "arialbd.ttf"),
+}
 
 
-def pretty_status(text):
-    """Bolds the first part (like the game mode) and tidies the dash."""
-    parts = [p.strip() for p in str(text).split(" - ") if p.strip()]
+def get_font(size, bold=False):
+    for path in FONT_FILES[bold]:
+        try:
+            return ImageFont.truetype(path, size)
+        except OSError:
+            continue
+    try:
+        return ImageFont.load_default(size=size)   # built in to Pillow 10.1 and newer
+    except TypeError:
+        return ImageFont.load_default()
+
+
+def fit_font(draw, text, size, max_width, bold=False):
+    """Shrinks the text size until the text fits in max_width."""
+    while size > 14:
+        font = get_font(size, bold)
+        if draw.textlength(text, font=font) <= max_width:
+            return font
+        size -= 2
+    return get_font(14, bold)
+
+
+def get_avatar(pid, cache):
+    """Downloads a player's profile picture (kept for later; a miss is retried after 10 minutes)."""
+    item = cache.get(pid)
+    if item and (item[0] is not None or time.time() - item[1] < 600):
+        return item[0]
+    data = None
+    try:
+        r = requests.get(AVATAR_URL.format(pid=pid), timeout=10, headers={"User-Agent": "Mozilla/5.0"})
+        if r.status_code == 200 and r.content:
+            data = r.content
+    except requests.RequestException:
+        pass
+    cache[pid] = (data, time.time())
+    return data
+
+
+def activity_lines(status, kind):
+    """Activity text -> (big line, smaller line), like 'LEGEND DIVISION' and 'ROUND 4/12'."""
+    if kind == "unknown":
+        return "Activity temporarily unavailable", ""
+    if kind == "wait":
+        return "Waiting for the first check", ""
+    parts = [p.strip() for p in str(status).split(" - ") if p.strip()]
     if not parts:
-        return str(text)
-    parts[0] = "**" + parts[0] + "**"
-    return " \u00B7 ".join(parts)
+        return str(status).upper(), ""
+    return parts[0].upper(), " \u00B7 ".join(parts[1:]).upper()
 
 
-def parse_rank(payload):
-    """Turns Ubisoft's rank reply into (rank line, stats line), or None if it has no rank block.
-    UNTESTED against a real reply: the field names come from the PC tool's rank code."""
-    found = sp.find_skill_profiles(payload)
-    if not found:
-        return None
+def build_board_image(rows, avatar_cache):
+    """Draws the dark status table and returns it as PNG bytes. Runs in a worker thread."""
+    height = HEAD_H + ROW_H * len(rows) + 6
+    img = Image.new("RGB", (IMG_W, height), BG)
+    d = ImageDraw.Draw(img)
+    head_font = get_font(26)
+    d.text((30, 16), "Player", fill=HEAD_COLOUR, font=head_font)
+    d.text((ACT_X, 16), "Activity", fill=HEAD_COLOUR, font=head_font)
 
-    def prof(item):
-        return item.get("profile") or {}
+    for i, row in enumerate(rows):
+        top = HEAD_H + i * ROW_H
+        bottom = top + ROW_H - 4
+        colour = STATE_COLOUR[row["kind"]]
+        d.rectangle([0, top, IMG_W, bottom], fill=ROW_BG)
+        d.rectangle([0, top, 5, bottom], fill=colour)
 
-    pc = [i for i in found if str(prof(i).get("platform_family") or "pc").lower() == "pc"] or found
-    exact = [i for i in pc if str(prof(i).get("board_id") or "").lower() == "ranked"]
-    loose = [i for i in pc if "ranked" in str(prof(i).get("board_id") or "").lower()]
-    item = (exact or loose or pc)[0]
-    profile = prof(item)
-    stats = item.get("season_statistics") or {}
-    outcomes = stats.get("match_outcomes") or {}
+        ax, ay = 24, top + (ROW_H - 4 - AVATAR_SIZE) // 2
+        data = get_avatar(row["pid"], avatar_cache)
+        tile = None
+        if data:
+            try:
+                tile = Image.open(io.BytesIO(data)).convert("RGB").resize((AVATAR_SIZE, AVATAR_SIZE))
+            except Exception:
+                tile = None
+        if tile is None:
+            tile = Image.new("RGB", (AVATAR_SIZE, AVATAR_SIZE), (44, 54, 72))
+            ImageDraw.Draw(tile).text((AVATAR_SIZE // 2, AVATAR_SIZE // 2), row["name"][:1].upper(),
+                                      fill=WHITE, font=get_font(40, True), anchor="mm")
+        mask = Image.new("L", (AVATAR_SIZE, AVATAR_SIZE), 0)
+        ImageDraw.Draw(mask).rounded_rectangle([0, 0, AVATAR_SIZE - 1, AVATAR_SIZE - 1], radius=8, fill=255)
+        img.paste(tile, (ax, ay), mask)
 
-    rank = sp.to_int(profile.get("rank"))
-    points = sp.to_int(profile.get("rank_points"))
-    if rank <= 0:
-        rank_line = "\U0001F3C5 **Unranked**"
-    else:
-        rank_line = ("\U0001F3C5 **" + sp.rank_name(rank) + "** \u00B7 " + format(points, ",")
-                     + " RP  *(rank " + str(rank) + ")*")
-    parts = []
-    wins, losses = sp.to_int(outcomes.get("wins")), sp.to_int(outcomes.get("losses"))
-    if wins + losses:
-        parts.append("%.0f%% win" % (100.0 * wins / (wins + losses)))
-    kills, deaths = sp.to_int(stats.get("kills")), sp.to_int(stats.get("deaths"))
-    if deaths:
-        parts.append("K/D %.2f" % (kills / deaths))
-    if wins + losses:
-        parts.append("%d games" % (wins + losses))
-    return rank_line, ("\U0001F4CA " + " \u00B7 ".join(parts)) if parts else ""
+        tx = ax + AVATAR_SIZE + 18
+        name_font = fit_font(d, row["name"], 34, ACT_X - tx - 16, bold=True)
+        d.text((tx, top + 26), row["name"], fill=WHITE, font=name_font)
+        d.text((tx, top + 26 + 46), STATE_LABEL[row["kind"]], fill=colour, font=get_font(26))
+
+        big, small = row["big"], row["small"]
+        y = top + 14
+        d.text((ACT_X, y), big, fill=WHITE, font=fit_font(d, big, 28, IMG_W - ACT_X - 20, bold=(row["kind"] != "unknown")))
+        y += 40
+        if small:
+            d.text((ACT_X, y), small, fill=SOFT, font=fit_font(d, small, 24, IMG_W - ACT_X - 20))
+        d.text((ACT_X, bottom - 36), row["time"], fill=GREY, font=get_font(22))
+
+    out = io.BytesIO()
+    img.save(out, format="PNG")
+    return out.getvalue()
+
+
+def local_time_text(ts):
+    """Time like '4:57 PM EST' in the TIMEZONE setting (default America/New_York)."""
+    name = os.environ.get("TIMEZONE", "").strip() or "America/New_York"
+    try:
+        from zoneinfo import ZoneInfo
+        moment = datetime.fromtimestamp(ts, tz=ZoneInfo(name))
+    except Exception:
+        moment = datetime.fromtimestamp(ts).astimezone()
+    return moment.strftime("%I:%M %p %Z").lstrip("0")
+
 
 
 class NotifyButton(discord.ui.Button):
@@ -231,7 +304,8 @@ class SiegeBot(discord.Client):
         self.tracked = {}          # profile id -> {name, status, since, checked}
         self.board = None          # {"channel_id", "message_id"} of the ONE shared embed
         self.legacy = []           # old one-embed-per-player messages, deleted once at start
-        self.rank_off_until = 0.0  # if the rank route is refused, wait until this time to retry
+        self.avatars = {}          # profile id -> (picture bytes or None, time fetched)
+        self.render_sig = None     # what the message showed last time, so it is only edited on a change
         self.alert = None          # {"channel_id", "message_id"} of the "ticket expired" alert
         self.stopped_reason = ""   # set when Ubisoft refuses; cleared once ticket.txt changes
         self.waiting_for_ticket = False
@@ -286,7 +360,7 @@ class SiegeBot(discord.Client):
                 self.tracked[pid] = {
                     "name": str(item.get("name") or "Tracked player")[:40],
                     "status": None, "since": time.time(), "checked": None,
-                    "notify": set(), "rank_lines": None, "rank_time": 0.0,
+                    "notify": set(),
                 }
                 for user_id in item.get("notify") or []:
                     try:
@@ -335,7 +409,7 @@ class SiegeBot(discord.Client):
                 except discord.HTTPException:
                     pass  # already gone, or no permission: not a problem
             self.legacy = []
-            await self.render_board(stopped=self.stopped_reason if self.waiting_for_ticket else "")
+            await self.render_board(stopped=self.stopped_reason if self.waiting_for_ticket else "", force=True)
             if not self.waiting_for_ticket:
                 await self.resolve_alert()
 
@@ -343,74 +417,26 @@ class SiegeBot(discord.Client):
         await self.sync_commands(guild)
 
     # ---------- the embed ----------
-    def make_embeds(self, stopped=""):
-        """One header card plus one small card per player (their picture sits left of the name).
-        They all live in the same single message."""
-        entries = list(self.tracked.values())
-        pids = list(self.tracked.keys())
-        kinds = [classify(e["status"]) for e in entries]
-        colours = {"match": 0xE74C3C, "queue": 0xF39C12, "lobby": 0x2ECC71,
-                   "unknown": 0x95A5A6, "wait": 0x95A5A6}
-        if stopped:
-            head_colour = 0x7F8C8D
-        elif "match" in kinds:
-            head_colour = 0xE74C3C
-        elif "queue" in kinds:
-            head_colour = 0xF39C12
-        elif "lobby" in kinds:
-            head_colour = 0x2ECC71
-        elif entries:
-            head_colour = 0x95A5A6
-        else:
-            head_colour = 0x5865F2
-        head = discord.Embed(title="\U0001F3AE  Rainbow Six Siege  \u00B7  Live Status",
-                             colour=discord.Colour(head_colour))
-
+    async def message_parts(self, stopped=""):
+        """Returns (text, picture bytes or None) for the one shared message."""
+        rows = []
+        for pid, e in self.tracked.items():
+            kind = classify(e["status"])
+            big, small = activity_lines(e["status"], kind)
+            rows.append({"pid": pid, "name": e["name"], "kind": kind, "big": big, "small": small,
+                         "time": local_time_text(e["since"]) if e["status"] else ""})
         lines = []
-        summary = []
-        for kind, label in (("match", "in a match"), ("queue", "queuing"), ("lobby", "in lobby")):
-            count = kinds.count(kind)
-            if count:
-                summary.append(STATE_EMOJI[kind] + " **" + str(count) + "** " + label)
-        if summary:
-            lines.append("   ".join(summary))
-        if not entries:
-            lines.append("Nobody is being tracked. Use /track to add someone.")
-        if "unknown" in kinds:
-            lines.append("*Unknown does not mean offline. Privacy settings can hide status.*")
         if stopped:
             lines.append("\u26D4 **Tracking stopped.** " + stopped)
-        if lines:
-            head.description = "\n".join(lines)[:4000]
-        embeds = [head]
-
-        for pid, e, kind in zip(pids, entries, kinds):
-            status = e["status"]
-            if not status:
-                value = "Waiting for the first check..."
-            elif kind == "unknown":
-                value = "Unknown (no active Siege activity found)"
-            else:
-                value = pretty_status(status)
-                bar = progress_bar(status)
-                if bar:
-                    value += "\n" + bar
-            rank_lines = e.get("rank_lines")
-            if rank_lines:
-                value += "\n" + "\n".join(x for x in rank_lines if x)
-            if status:
-                value += "\n\u23F1  since <t:%d:R>" % int(e["since"])
-            card = discord.Embed(description=value[:4000], colour=discord.Colour(colours[kind]))
-            card.set_author(name=STATE_EMOJI[kind] + "  " + e["name"][:200],
-                            icon_url=AVATAR_URL.format(pid=pid))
-            embeds.append(card)
-
-        last = embeds[-1]
-        checked = [e["checked"] for e in entries if e["checked"]]
-        if checked:
-            last.timestamp = datetime.fromtimestamp(max(checked), tz=timezone.utc)
-        last.set_footer(text="Updates about every " + str(self.poll) + "s  \u00B7  Last checked")
-        return embeds
+        if not rows:
+            lines.append("Nobody is being tracked. Use /track to add someone.")
+        else:
+            lines.append("-# Updates about every " + str(self.poll) + "s  \u00B7  Unknown does not mean "
+                         "offline. Privacy settings can hide status.")
+        png = None
+        if rows:
+            png = await asyncio.to_thread(build_board_image, rows, self.avatars)
+        return "\n".join(lines)[:1900], png
 
     def make_view(self):
         """The row of bell buttons (None when nobody is tracked)."""
@@ -458,51 +484,43 @@ class SiegeBot(discord.Client):
         except discord.HTTPException:
             print(sp.stamp() + "  Could not post the queue ping.")
 
-    async def render_board(self, stopped=""):
-        """Edits the one shared embed. If its message was deleted, posts a fresh one there."""
+    async def render_board(self, stopped="", force=False):
+        """Edits the one shared message, only when something on it changed. If the message was
+        deleted, posts a fresh one in the same channel."""
         if not self.board:
             return
-        embeds = self.make_embeds(stopped)
+        sig = (stopped, tuple((pid, e["name"], e["status"], int(e["since"]), len(e["notify"]))
+                              for pid, e in self.tracked.items()))
+        if sig == self.render_sig and not force:
+            return
+        text, png = await self.message_parts(stopped)
+
+        def files():
+            return [discord.File(io.BytesIO(png), filename="status.png")] if png else []
+
         cid, mid = self.board["channel_id"], self.board["message_id"]
         try:
             channel = self.get_channel(cid) or await self.fetch_channel(cid)
-            await channel.get_partial_message(mid).edit(embeds=embeds, view=self.make_view())
+            await channel.get_partial_message(mid).edit(content=text, attachments=files(),
+                                                        embeds=[], view=self.make_view())
+            self.render_sig = sig
         except discord.NotFound:
             try:
                 channel = self.get_channel(cid) or await self.fetch_channel(cid)
-                message = await channel.send(embeds=embeds, view=self.make_view())
+                message = await channel.send(content=text, files=files(), view=self.make_view())
                 self.board = {"channel_id": message.channel.id, "message_id": message.id}
+                self.render_sig = sig
                 self.save()
-                print(sp.stamp() + "  The embed was deleted, so a new one was posted.")
+                print(sp.stamp() + "  The status message was deleted, so a new one was posted.")
             except discord.HTTPException:
-                print(sp.stamp() + "  The embed's message or channel is gone. Use /track to "
+                print(sp.stamp() + "  The status message or channel is gone. Use /track to "
                       "post a new one.")
                 self.board = None
                 self.save()
         except discord.Forbidden:
-            print(sp.stamp() + "  No permission to edit the embed.")
+            print(sp.stamp() + "  No permission to edit the status message.")
         except discord.HTTPException as e:
-            print(sp.stamp() + "  Could not update the embed (HTTP " + str(e.status) + ").")
-
-    def note_ticket(self, auth):
-        """Prints which field NAMES the ticket has (never the values). If the ticket names the
-        account's own profile ID, uses it for the rank lookup's profile header (a guess that may
-        help Ubisoft accept the rank route). A UBI_OWN_PROFILE_ID you set yourself always wins."""
-        info = sp.ticket_info(auth)
-        used = "no"
-        if USER_OWN_PROFILE:
-            used = "yes (from UBI_OWN_PROFILE_ID)"
-        else:
-            os.environ.pop("UBI_OWN_PROFILE_ID", None)
-            for key in ("pid", "sub", "uid", "profileId", "profile_id"):
-                try:
-                    os.environ["UBI_OWN_PROFILE_ID"] = str(uuid.UUID(str(info.get(key) or "")))
-                    used = "yes (from the ticket)"
-                    break
-                except ValueError:
-                    continue
-        print(sp.stamp() + "  Ticket fields: " + (", ".join(sorted(str(k) for k in info)) or "none")
-              + ". Own profile ID for rank lookups: " + used + ".")
+            print(sp.stamp() + "  Could not update the status message (HTTP " + str(e.status) + ").")
 
     # ---------- ticket.txt ----------
     def ticket_file_mtime(self):
@@ -600,31 +618,6 @@ class SiegeBot(discord.Client):
         await self.render_board(stopped=reason + " Paste a fresh ticket into ticket.txt and save it.")
         await self.send_alert(reason)
 
-    async def refresh_ranks(self, auth, session_id, app_id):
-        """Looks up rank, win rate and K/D for each player at most every 10 minutes."""
-        if time.time() < self.rank_off_until:
-            return
-        for pid, entry in list(self.tracked.items()):
-            now = time.time()
-            if now - entry.get("rank_time", 0.0) < RANK_REFRESH:
-                continue
-            entry["rank_time"] = now
-            try:
-                payload = await asyncio.to_thread(sp.fetch_rank, pid, auth, session_id, app_id)
-            except sp.RankRefused as e:
-                print(sp.stamp() + "  " + str(e) + " Rank and stats are skipped for the next hour.")
-                self.rank_off_until = time.time() + 3600
-                return
-            if payload is None:
-                entry["rank_time"] = now - RANK_REFRESH + 60  # busy: try again in a minute
-                continue
-            lines = parse_rank(payload)
-            if lines is None:
-                print(sp.stamp() + "  Rank reply for " + entry["name"] + " was not recognized "
-                      "(or they hide their stats).")
-            entry["rank_lines"] = lines
-            await asyncio.sleep(1)
-
     async def poll_loop(self):
         await self.wait_until_ready()
         wait_next = 1
@@ -646,8 +639,6 @@ class SiegeBot(discord.Client):
                 if not fresh:
                     continue  # changed but still empty/placeholder/unreadable
                 self.ubi = fresh
-                self.note_ticket(fresh[0])
-                self.rank_off_until = 0.0
                 self.waiting_for_ticket = False
                 self.stopped_reason = ""
                 print(sp.stamp() + "  New ticket found in ticket.txt. Resuming.")
@@ -706,7 +697,6 @@ class SiegeBot(discord.Client):
                     entry["since"] = now
                     print(sp.stamp() + "  " + entry["name"] + ": " + status)
                 entry["checked"] = now
-            await self.refresh_ranks(auth, session_id, app_id)
             await self.render_board()
             for entry in started_queue:
                 await self.notify_queue(entry)
@@ -718,7 +708,7 @@ client = SiegeBot()
 # ---------- the slash commands ----------
 @client.tree.command(name="track", description="Track a Rainbow Six Siege player's status in this channel")
 @app_commands.describe(player="The player's Ubisoft username, or their profile ID (a UUID)",
-                       name="Name to show on the embed (optional; the username is used if left blank)")
+                       name="Name to show (optional; the username is used if left blank)")
 @app_commands.default_permissions(manage_guild=True)
 @app_commands.guild_only()
 async def track(interaction: discord.Interaction, player: str, name: Optional[str] = None):
@@ -788,23 +778,27 @@ async def track(interaction: discord.Interaction, player: str, name: Optional[st
             pass  # not fatal here: fall through to the "Player xxxxxxxx" fallback below
     display = display or ("Player " + pid[:8])
     client.tracked[pid] = {"name": display, "status": None, "since": time.time(), "checked": None,
-                           "notify": set(), "rank_lines": None, "rank_time": 0.0}
+                           "notify": set()}
 
     if client.board is None:
         # First player (or the old embed is gone): post the one shared embed in this channel.
         try:
-            message = await interaction.channel.send(embeds=client.make_embeds(), view=client.make_view())
+            text, png = await client.message_parts()
+            message = await interaction.channel.send(
+                content=text, view=client.make_view(),
+                files=[discord.File(io.BytesIO(png), filename="status.png")] if png else [])
         except discord.HTTPException:
             client.tracked.pop(pid, None)
             await interaction.followup.send(
                 "I could not post here. Check that the bot has View Channel, Send Messages and "
-                "Embed Links in this channel.", ephemeral=True)
+                "Attach Files in this channel.", ephemeral=True)
             return
         client.board = {"channel_id": message.channel.id, "message_id": message.id}
+        client.render_sig = None
         client.save()
         client.wake.set()
         await interaction.followup.send(
-            "Tracking " + display + ". The embed will update about every " + str(client.poll)
+            "Tracking " + display + ". The status will update about every " + str(client.poll)
             + " seconds.", ephemeral=True)
         return
 
@@ -812,7 +806,7 @@ async def track(interaction: discord.Interaction, player: str, name: Optional[st
     await client.render_board()
     client.wake.set()
     await interaction.followup.send(
-        "Added " + display + " to the embed in <#" + str(client.board["channel_id"]) + ">.",
+        "Added " + display + " to the status message in <#" + str(client.board["channel_id"]) + ">.",
         ephemeral=True)
 
 
@@ -830,7 +824,7 @@ async def tracked_name_choices(interaction: discord.Interaction, current: str):
     return [app_commands.Choice(name=e["name"][:100], value=pid) for pid, e in matches[:25]]
 
 
-@client.tree.command(name="untrack", description="Stop tracking a player and delete their embed")
+@client.tree.command(name="untrack", description="Stop tracking a player and remove them from the status")
 @app_commands.describe(player="Pick from the list of currently tracked players")
 @app_commands.autocomplete(player=tracked_name_choices)
 @app_commands.default_permissions(manage_guild=True)
@@ -939,7 +933,7 @@ async def tracking(interaction: discord.Interaction):
     lines = [e["name"] for e in client.tracked.values()]
     text = "\n".join(lines)
     if client.board:
-        text += "\n\nShown in one embed in <#" + str(client.board["channel_id"]) + ">."
+        text += "\n\nShown in one message in <#" + str(client.board["channel_id"]) + ">."
     if client.stopped_reason:
         text += "\n\nTracking is stopped: " + client.stopped_reason
     await interaction.response.send_message(text[:1900], ephemeral=True)
@@ -956,7 +950,6 @@ def main():
     if fresh:
         client.ubi = fresh
         print(sp.stamp() + "  Using the ticket from ticket.txt.")
-        client.note_ticket(fresh[0])
     else:
         client.waiting_for_ticket = True
         client.stopped_reason = "No ticket yet."
