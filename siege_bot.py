@@ -1,5 +1,9 @@
 """Siege presence Discord bot (slash commands).
 
+Under the embed there is one button per tracked player ("\U0001F514 Name"). Anyone can press it to be
+pinged when that player starts queuing (press again to turn it off). The ping is posted in the
+embed's channel and deletes itself after 30 seconds.
+
 Type these in a server channel:
     /track player [name]  -> player can be a Ubisoft username OR a profile ID.
                              Everyone is shown in ONE embed message. The first /track posts it
@@ -18,7 +22,10 @@ within about 10 seconds, with no restart. The ticket is never sent anywhere but 
 printed, and never saved in tracked.json.
 
 Settings come from environment variables set in run_bot.bat:
-    UBI_AUTHORIZATION   used ONLY to create ticket.txt the first time (see above)
+    UBI_AUTHORIZATION   copied into ticket.txt the first time, and again whenever you CHANGE it
+                        (on Railway: change the variable and redeploy, no file editing needed)
+    ALERT_USER_ID       optional: your Discord user ID (a number). When the ticket expires the
+                        bot posts an alert in the embed's channel and pings you
     DISCORD_BOT_TOKEN   your bot's token (it is a password; never share it)
     POLL_SECONDS        optional (default 25, never lower than 25)
     UBI_PLATFORM_APP_ID optional (sent as x-platform-appid, same as siege_presence.py)
@@ -29,6 +36,7 @@ all tracked players, never more often than every 25 seconds, and waits (no repea
 ticket or token inside it). The script never prints the ticket or the bot token.
 """
 import asyncio
+import hashlib
 import json
 import os
 import re
@@ -45,6 +53,8 @@ from discord import app_commands
 import siege_presence as sp
 
 MAX_TRACKED = 5   # keeps the Ubisoft request small and the channel tidy
+NOTIFY_DELETE_AFTER = 30   # seconds before a queue ping deletes itself
+MAX_NOTIFY = 20           # people who can subscribe to one player
 MIN_GAP = 25      # seconds between Ubisoft requests, never lower
 FOLDER = os.path.dirname(os.path.abspath(__file__))
 # DATA_DIR is where ticket.txt and tracked.json live. Locally this is just the script's own
@@ -53,6 +63,7 @@ FOLDER = os.path.dirname(os.path.abspath(__file__))
 DATA_DIR = os.environ.get("DATA_DIR", "").strip() or FOLDER
 DATA_FILE = os.path.join(DATA_DIR, "tracked.json")
 TICKET_FILE = os.path.join(DATA_DIR, "ticket.txt")
+SEED_FILE = os.path.join(DATA_DIR, "ticket_seed.txt")  # fingerprint (not the ticket) of the last UBI_AUTHORIZATION used
 TICKET_CHECK_GAP = 10  # seconds between checks of ticket.txt while waiting for a fresh one
 
 NAME_LOOKUP_URL = "https://public-ubiservices.ubi.com/v3/profiles"
@@ -158,6 +169,20 @@ def pretty_status(text):
     return " \u00B7 ".join(parts)
 
 
+class NotifyButton(discord.ui.Button):
+    """One button per tracked player. Pressing it toggles a queue ping for whoever pressed."""
+
+    def __init__(self, pid, name, count):
+        label = name[:60] + ((" (" + str(count) + ")") if count else "")
+        super().__init__(label=label, emoji="\U0001F514",
+                         style=discord.ButtonStyle.primary if count else discord.ButtonStyle.secondary,
+                         custom_id="notify:" + pid)
+        self.pid = pid
+
+    async def callback(self, interaction):
+        await client.toggle_notify(interaction, self.pid)
+
+
 class SiegeBot(discord.Client):
     def __init__(self):
         super().__init__(intents=discord.Intents.default())  # no privileged intents needed
@@ -165,6 +190,7 @@ class SiegeBot(discord.Client):
         self.tracked = {}          # profile id -> {name, status, since, checked}
         self.board = None          # {"channel_id", "message_id"} of the ONE shared embed
         self.legacy = []           # old one-embed-per-player messages, deleted once at start
+        self.alert = None          # {"channel_id", "message_id"} of the "ticket expired" alert
         self.stopped_reason = ""   # set when Ubisoft refuses; cleared once ticket.txt changes
         self.waiting_for_ticket = False
         self.wake = None
@@ -185,6 +211,13 @@ class SiegeBot(discord.Client):
         players = []
         if isinstance(data, dict):
             players = data.get("players") or []
+            alert = data.get("alert")
+            if isinstance(alert, dict):
+                try:
+                    self.alert = {"channel_id": int(alert["channel_id"]),
+                                  "message_id": int(alert["message_id"])}
+                except (KeyError, ValueError, TypeError):
+                    self.alert = None
             board = data.get("board")
             if isinstance(board, dict):
                 try:
@@ -211,15 +244,22 @@ class SiegeBot(discord.Client):
                 self.tracked[pid] = {
                     "name": str(item.get("name") or "Tracked player")[:40],
                     "status": None, "since": time.time(), "checked": None,
+                    "notify": set(),
                 }
+                for user_id in item.get("notify") or []:
+                    try:
+                        self.tracked[pid]["notify"].add(int(user_id))
+                    except (ValueError, TypeError):
+                        pass
             except (KeyError, ValueError, TypeError):
                 continue
         if isinstance(data, list):
             self.save()
 
     def save(self):
-        data = {"board": self.board,
-                "players": [{"profile_id": pid, "name": e["name"]} for pid, e in self.tracked.items()]}
+        data = {"board": self.board, "alert": self.alert,
+                "players": [{"profile_id": pid, "name": e["name"], "notify": sorted(e["notify"])}
+                            for pid, e in self.tracked.items()]}
         try:
             with open(DATA_FILE, "w", encoding="utf-8") as f:
                 json.dump(data, f, indent=2)
@@ -253,7 +293,9 @@ class SiegeBot(discord.Client):
                 except discord.HTTPException:
                     pass  # already gone, or no permission: not a problem
             self.legacy = []
-            await self.render_board()
+            await self.render_board(stopped=self.stopped_reason if self.waiting_for_ticket else "")
+            if not self.waiting_for_ticket:
+                await self.resolve_alert()
 
     async def on_guild_join(self, guild):
         await self.sync_commands(guild)
@@ -314,6 +356,52 @@ class SiegeBot(discord.Client):
         embed.set_footer(text="Updates about every " + str(self.poll) + "s  \u00B7  Last checked")
         return embed
 
+    def make_view(self):
+        """The row of bell buttons (None when nobody is tracked)."""
+        if not self.tracked:
+            return None
+        view = discord.ui.View(timeout=None)
+        for pid, e in self.tracked.items():
+            view.add_item(NotifyButton(pid, e["name"], len(e["notify"])))
+        return view
+
+    async def toggle_notify(self, interaction, pid):
+        entry = self.tracked.get(pid)
+        if not entry:
+            await interaction.response.send_message("That player is not tracked any more.",
+                                                    ephemeral=True)
+            return
+        user_id = interaction.user.id
+        if user_id in entry["notify"]:
+            entry["notify"].discard(user_id)
+            reply = "Okay, I won't ping you when " + entry["name"] + " starts queuing."
+        elif len(entry["notify"]) >= MAX_NOTIFY:
+            await interaction.response.send_message(
+                "Too many people are already subscribed to " + entry["name"] + ".", ephemeral=True)
+            return
+        else:
+            entry["notify"].add(user_id)
+            reply = ("Okay, I'll ping you when " + entry["name"] + " starts queuing. "
+                     "Press the button again to turn it off.")
+        self.save()
+        await interaction.response.send_message(reply, ephemeral=True)
+        await self.render_board(stopped=self.stopped_reason if self.waiting_for_ticket else "")
+
+    async def notify_queue(self, entry):
+        """Pings everyone subscribed to this player. The ping deletes itself after 30 seconds."""
+        if not self.board or not entry["notify"]:
+            return
+        users = sorted(entry["notify"])
+        text = ("\U0001F514 " + " ".join("<@" + str(u) + ">" for u in users)
+                + " **" + entry["name"] + "** is queuing!")
+        mentions = discord.AllowedMentions(users=[discord.Object(id=u) for u in users])
+        try:
+            channel = self.get_channel(self.board["channel_id"]) or await self.fetch_channel(self.board["channel_id"])
+            await channel.send(text[:1900], allowed_mentions=mentions,
+                               delete_after=NOTIFY_DELETE_AFTER)
+        except discord.HTTPException:
+            print(sp.stamp() + "  Could not post the queue ping.")
+
     async def render_board(self, stopped=""):
         """Edits the one shared embed. If its message was deleted, posts a fresh one there."""
         if not self.board:
@@ -322,11 +410,11 @@ class SiegeBot(discord.Client):
         cid, mid = self.board["channel_id"], self.board["message_id"]
         try:
             channel = self.get_channel(cid) or await self.fetch_channel(cid)
-            await channel.get_partial_message(mid).edit(embed=embed)
+            await channel.get_partial_message(mid).edit(embed=embed, view=self.make_view())
         except discord.NotFound:
             try:
                 channel = self.get_channel(cid) or await self.fetch_channel(cid)
-                message = await channel.send(embed=embed)
+                message = await channel.send(embed=embed, view=self.make_view())
                 self.board = {"channel_id": message.channel.id, "message_id": message.id}
                 self.save()
                 print(sp.stamp() + "  The embed was deleted, so a new one was posted.")
@@ -365,13 +453,68 @@ class SiegeBot(discord.Client):
         return auth, session_id, app_id
 
     def ensure_ticket_file(self, seed_auth):
-        if os.path.exists(TICKET_FILE):
-            return
+        """Creates ticket.txt, and refreshes it when UBI_AUTHORIZATION has been CHANGED.
+
+        A short fingerprint of the last UBI_AUTHORIZATION used is kept in ticket_seed.txt (the
+        ticket itself is never copied there), so a restart with the same old value never
+        overwrites a ticket you pasted into ticket.txt by hand."""
+        seed_ok = bool(seed_auth) and seed_auth.startswith("Ubi_v1 t=") and "PASTE_TICKET_HERE" not in seed_auth
+        digest = hashlib.sha256(seed_auth.encode("utf-8")).hexdigest() if seed_ok else ""
         try:
+            with open(SEED_FILE, "r", encoding="utf-8") as f:
+                last = f.read().strip()
+        except OSError:
+            last = ""
+        have_file = os.path.exists(TICKET_FILE)
+        try:
+            if have_file and (not seed_ok or digest == last):
+                return
+            if have_file and not last:
+                # First start with this feature: remember the variable, keep the file as it is.
+                with open(SEED_FILE, "w", encoding="utf-8") as f:
+                    f.write(digest)
+                return
             with open(TICKET_FILE, "w", encoding="utf-8") as f:
-                f.write(seed_auth or "Ubi_v1 t=PASTE_TICKET_HERE")
+                f.write(seed_auth if seed_ok else "Ubi_v1 t=PASTE_TICKET_HERE")
+            if seed_ok:
+                with open(SEED_FILE, "w", encoding="utf-8") as f:
+                    f.write(digest)
+                print(sp.stamp() + "  Saved the ticket from UBI_AUTHORIZATION into ticket.txt.")
         except OSError:
             print(sp.stamp() + "  Could not create ticket.txt. Create it by hand next to siege_bot.py.")
+
+    # ---------- the "ticket expired" alert ----------
+    async def send_alert(self, reason):
+        if self.alert or not self.board:
+            return  # already alerted, or there is no channel to post in yet
+        user_id = os.environ.get("ALERT_USER_ID", "").strip()
+        ping = "<@" + user_id + "> " if user_id.isdigit() else ""
+        mentions = (discord.AllowedMentions(users=[discord.Object(id=int(user_id))])
+                    if user_id.isdigit() else discord.AllowedMentions.none())
+        text = (ping + "\u26A0\uFE0F **Siege tracker needs a fresh ticket.** " + reason
+                + " Tracking is paused until you put in a new one (on Railway: change "
+                "UBI_AUTHORIZATION and redeploy).")
+        try:
+            channel = self.get_channel(self.board["channel_id"]) or await self.fetch_channel(self.board["channel_id"])
+            message = await channel.send(text[:1900], allowed_mentions=mentions)
+        except discord.HTTPException:
+            print(sp.stamp() + "  Could not post the ticket alert.")
+            return
+        self.alert = {"channel_id": message.channel.id, "message_id": message.id}
+        self.save()
+
+    async def resolve_alert(self):
+        if not self.alert:
+            return
+        ref, self.alert = self.alert, None
+        self.save()
+        try:
+            channel = self.get_channel(ref["channel_id"]) or await self.fetch_channel(ref["channel_id"])
+            await channel.get_partial_message(ref["message_id"]).edit(
+                content="\u2705 Siege tracker has a working ticket again.",
+                allowed_mentions=discord.AllowedMentions.none())
+        except discord.HTTPException:
+            pass  # message already gone: not a problem
 
     # ---------- the Ubisoft polling ----------
     async def stop_all(self, reason):
@@ -379,6 +522,7 @@ class SiegeBot(discord.Client):
         self.waiting_for_ticket = True
         print(sp.stamp() + "  " + reason + " Waiting for a fresh ticket in ticket.txt.")
         await self.render_board(stopped=reason + " Paste a fresh ticket into ticket.txt and save it.")
+        await self.send_alert(reason)
 
     async def poll_loop(self):
         await self.wait_until_ready()
@@ -404,6 +548,8 @@ class SiegeBot(discord.Client):
                 self.waiting_for_ticket = False
                 self.stopped_reason = ""
                 print(sp.stamp() + "  New ticket found in ticket.txt. Resuming.")
+                await self.render_board()
+                await self.resolve_alert()
 
             wait_next = self.poll
             if not self.tracked or self.ubi is None:
@@ -443,17 +589,23 @@ class SiegeBot(discord.Client):
                 continue
 
             now = time.time()
+            started_queue = []
             for pid in ids:
                 entry = self.tracked.get(pid)
                 if not entry:
                     continue
                 status = sp.describe_state(sp.pick_status(payload, pid, sp.SIEGE_SPACE_IDS))
                 if status != entry["status"]:
+                    if (entry["status"] is not None and classify(status) == "queue"
+                            and classify(entry["status"]) != "queue"):
+                        started_queue.append(entry)
                     entry["status"] = status
                     entry["since"] = now
                     print(sp.stamp() + "  " + entry["name"] + ": " + status)
                 entry["checked"] = now
             await self.render_board()
+            for entry in started_queue:
+                await self.notify_queue(entry)
 
 
 client = SiegeBot()
@@ -531,12 +683,13 @@ async def track(interaction: discord.Interaction, player: str, name: Optional[st
         except (sp.AuthError, sp.RetryLater):
             pass  # not fatal here: fall through to the "Player xxxxxxxx" fallback below
     display = display or ("Player " + pid[:8])
-    client.tracked[pid] = {"name": display, "status": None, "since": time.time(), "checked": None}
+    client.tracked[pid] = {"name": display, "status": None, "since": time.time(), "checked": None,
+                           "notify": set()}
 
     if client.board is None:
         # First player (or the old embed is gone): post the one shared embed in this channel.
         try:
-            message = await interaction.channel.send(embed=client.make_embed())
+            message = await interaction.channel.send(embed=client.make_embed(), view=client.make_view())
         except discord.HTTPException:
             client.tracked.pop(pid, None)
             await interaction.followup.send(
