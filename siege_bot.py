@@ -55,6 +55,7 @@ import siege_presence as sp
 MAX_TRACKED = 5   # keeps the Ubisoft request small and the channel tidy
 # UNTESTED guess: Ubisoft's public profile picture address. If it is wrong, Discord simply shows no picture.
 AVATAR_URL = "https://ubisoft-avatars.akamaized.net/{pid}/default_146_146.png"
+RANK_REFRESH = 600          # seconds between rank/stat lookups per player (they change slowly)
 NOTIFY_DELETE_AFTER = 30   # seconds before a queue ping deletes itself
 MAX_NOTIFY = 20           # people who can subscribe to one player
 MIN_GAP = 25      # seconds between Ubisoft requests, never lower
@@ -171,6 +172,43 @@ def pretty_status(text):
     return " \u00B7 ".join(parts)
 
 
+def parse_rank(payload):
+    """Turns Ubisoft's rank reply into (rank line, stats line), or None if it has no rank block.
+    UNTESTED against a real reply: the field names come from the PC tool's rank code."""
+    found = sp.find_skill_profiles(payload)
+    if not found:
+        return None
+
+    def prof(item):
+        return item.get("profile") or {}
+
+    pc = [i for i in found if str(prof(i).get("platform_family") or "pc").lower() == "pc"] or found
+    exact = [i for i in pc if str(prof(i).get("board_id") or "").lower() == "ranked"]
+    loose = [i for i in pc if "ranked" in str(prof(i).get("board_id") or "").lower()]
+    item = (exact or loose or pc)[0]
+    profile = prof(item)
+    stats = item.get("season_statistics") or {}
+    outcomes = stats.get("match_outcomes") or {}
+
+    rank = sp.to_int(profile.get("rank"))
+    points = sp.to_int(profile.get("rank_points"))
+    if rank <= 0:
+        rank_line = "\U0001F3C5 **Unranked**"
+    else:
+        rank_line = ("\U0001F3C5 **" + sp.rank_name(rank) + "** \u00B7 " + format(points, ",")
+                     + " RP  *(rank " + str(rank) + ")*")
+    parts = []
+    wins, losses = sp.to_int(outcomes.get("wins")), sp.to_int(outcomes.get("losses"))
+    if wins + losses:
+        parts.append("%.0f%% win" % (100.0 * wins / (wins + losses)))
+    kills, deaths = sp.to_int(stats.get("kills")), sp.to_int(stats.get("deaths"))
+    if deaths:
+        parts.append("K/D %.2f" % (kills / deaths))
+    if wins + losses:
+        parts.append("%d games" % (wins + losses))
+    return rank_line, ("\U0001F4CA " + " \u00B7 ".join(parts)) if parts else ""
+
+
 class NotifyButton(discord.ui.Button):
     """One button per tracked player. Pressing it toggles a queue ping for whoever pressed."""
 
@@ -192,6 +230,7 @@ class SiegeBot(discord.Client):
         self.tracked = {}          # profile id -> {name, status, since, checked}
         self.board = None          # {"channel_id", "message_id"} of the ONE shared embed
         self.legacy = []           # old one-embed-per-player messages, deleted once at start
+        self.rank_off_until = 0.0  # if the rank route is refused, wait until this time to retry
         self.alert = None          # {"channel_id", "message_id"} of the "ticket expired" alert
         self.stopped_reason = ""   # set when Ubisoft refuses; cleared once ticket.txt changes
         self.waiting_for_ticket = False
@@ -246,7 +285,7 @@ class SiegeBot(discord.Client):
                 self.tracked[pid] = {
                     "name": str(item.get("name") or "Tracked player")[:40],
                     "status": None, "since": time.time(), "checked": None,
-                    "notify": set(),
+                    "notify": set(), "rank_lines": None, "rank_time": 0.0,
                 }
                 for user_id in item.get("notify") or []:
                     try:
@@ -355,6 +394,9 @@ class SiegeBot(discord.Client):
                 bar = progress_bar(status)
                 if bar:
                     value += "\n" + bar
+            rank_lines = e.get("rank_lines")
+            if rank_lines:
+                value += "\n" + "\n".join(x for x in rank_lines if x)
             if status:
                 value += "\n\u23F1  since <t:%d:R>" % int(e["since"])
             card = discord.Embed(description=value[:4000], colour=discord.Colour(colours[kind]))
@@ -537,6 +579,31 @@ class SiegeBot(discord.Client):
         await self.render_board(stopped=reason + " Paste a fresh ticket into ticket.txt and save it.")
         await self.send_alert(reason)
 
+    async def refresh_ranks(self, auth, session_id, app_id):
+        """Looks up rank, win rate and K/D for each player at most every 10 minutes."""
+        if time.time() < self.rank_off_until:
+            return
+        for pid, entry in list(self.tracked.items()):
+            now = time.time()
+            if now - entry.get("rank_time", 0.0) < RANK_REFRESH:
+                continue
+            entry["rank_time"] = now
+            try:
+                payload = await asyncio.to_thread(sp.fetch_rank, pid, auth, session_id, app_id)
+            except sp.RankRefused as e:
+                print(sp.stamp() + "  " + str(e) + " Rank and stats are skipped for the next hour.")
+                self.rank_off_until = time.time() + 3600
+                return
+            if payload is None:
+                entry["rank_time"] = now - RANK_REFRESH + 60  # busy: try again in a minute
+                continue
+            lines = parse_rank(payload)
+            if lines is None:
+                print(sp.stamp() + "  Rank reply for " + entry["name"] + " was not recognized "
+                      "(or they hide their stats).")
+            entry["rank_lines"] = lines
+            await asyncio.sleep(1)
+
     async def poll_loop(self):
         await self.wait_until_ready()
         wait_next = 1
@@ -616,6 +683,7 @@ class SiegeBot(discord.Client):
                     entry["since"] = now
                     print(sp.stamp() + "  " + entry["name"] + ": " + status)
                 entry["checked"] = now
+            await self.refresh_ranks(auth, session_id, app_id)
             await self.render_board()
             for entry in started_queue:
                 await self.notify_queue(entry)
@@ -697,7 +765,7 @@ async def track(interaction: discord.Interaction, player: str, name: Optional[st
             pass  # not fatal here: fall through to the "Player xxxxxxxx" fallback below
     display = display or ("Player " + pid[:8])
     client.tracked[pid] = {"name": display, "status": None, "since": time.time(), "checked": None,
-                           "notify": set()}
+                           "notify": set(), "rank_lines": None, "rank_time": 0.0}
 
     if client.board is None:
         # First player (or the old embed is gone): post the one shared embed in this channel.
