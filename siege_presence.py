@@ -341,6 +341,54 @@ def fetch(profile_id, auth, session_id, app_id, query_hash):
         raise RetryLater()
 
 
+PROFILES_URL = "https://public-ubiservices.ubi.com/v2/profiles"
+
+
+def fetch_profile_name(profile_id, auth, session_id, app_id):
+    """Looks up a player's display name from their profile ID.
+
+    UNTESTED: the field names here are from reading other people's client code, not from a real
+    reply. Returns the name, or None if the route fails, is refused, or the shape is unexpected
+    (never raises for a bad/unexpected reply -- only for AuthError/RetryLater, same as the other
+    fetch_* functions, so callers can fall back to asking for a name instead).
+    """
+    headers = {
+        "Authorization": auth,
+        "Ubi-SessionId": session_id,
+        "Ubi-AppId": app_id,
+        "Ubi-RequestedPlatformType": "uplay",
+        "Ubi-LocaleCode": "en-US",
+        "User-Agent": "Mozilla/5.0",
+        "Content-Type": "application/json",
+    }
+    try:
+        r = requests.get(PROFILES_URL, params={"userId": profile_id, "platformType": "uplay"},
+                         headers=clean(headers), timeout=20)
+    except requests.RequestException:
+        raise RetryLater()
+    if r.status_code in (401, 403):
+        raise AuthError()
+    if r.status_code == 429:
+        try:
+            wait = int(r.headers.get("Retry-After", ""))
+        except ValueError:
+            wait = None
+        raise RetryLater(wait)
+    if r.status_code >= 500:
+        raise RetryLater()
+    if r.status_code != 200:
+        return None
+    try:
+        data = r.json()
+    except ValueError:
+        return None
+    profiles = data.get("profiles") if isinstance(data, dict) else None
+    if not profiles or not isinstance(profiles, list):
+        return None
+    name = profiles[0].get("nameOnPlatform") if isinstance(profiles[0], dict) else None
+    return str(name).strip() or None if name else None
+
+
 def fetch_online(profile_id, auth, session_id, app_id):
     """Simple online-status route: online flag plus which game the player is in."""
     headers = {
@@ -502,24 +550,11 @@ def pick_status(payload, profile_id, space_id):
 
 
 def describe_state(text):
-    """Turns Ubisoft's activity text into plain wording. Unfamiliar text is shown as-is."""
+    """Tidies up Ubisoft's activity text (title case) instead of translating it."""
     raw = str(text or "").strip()
     if not raw or raw == "unknown":
         return "Unknown (no active Siege activity found)"
-    upper = raw.upper()
-    if upper.startswith("LOOKING FOR"):
-        mode = raw[len("LOOKING FOR"):].strip().lower() or "a match"
-        return "Queuing: " + mode + "   [" + raw + "]"
-    if upper == "IN MENU":
-        return "In lobby (menu)   [" + raw + "]"
-    if upper == "DEATHMATCH":
-        return "In deathmatch   [" + raw + "]"
-    if " - ROUND " in upper:
-        mode, _, rest = raw.partition(" - ")
-        mode_l = mode.strip().lower()
-        label = "ranked game" if mode_l == "ranked" else mode_l
-        return "In " + label + ", " + rest.strip().lower() + "   [" + raw + "]"
-    return "Other: " + raw
+    return raw.title()
 
 
 RANK_URL = "https://public-ubiservices.ubi.com/v2/spaces/{space}/title/r6s/skill/full_profiles"
