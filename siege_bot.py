@@ -58,7 +58,7 @@ class SiegeBot(discord.Client):
         self.stopped_reason = ""   # set when Ubisoft refuses; cleared once ticket.txt changes
         self.waiting_for_ticket = False
         self.wake = None
-        self.poll = 25
+        self.poll = 45
         self.query_text = sp.GUESSED_QUERY
         self.ubi = None            # (auth, session id, app id)
         self.ticket_mtime = 0.0
@@ -378,6 +378,77 @@ async def untrack(interaction: discord.Interaction, player: str):
     except discord.HTTPException:
         pass  # already gone, or no permission: not a problem
     await interaction.response.send_message("Stopped tracking " + entry["name"] + ".", ephemeral=True)
+
+
+last_match_call = 0.0
+
+
+@client.tree.command(name="match", description="EXPERIMENTAL: try to see who is in the current match")
+@app_commands.describe(player="A tracked player's name, or a profile ID")
+@app_commands.autocomplete(player=tracked_name_choices)
+@app_commands.default_permissions(manage_guild=True)
+@app_commands.guild_only()
+async def match(interaction: discord.Interaction, player: str):
+    global last_match_call
+    if client.waiting_for_ticket or client.ubi is None:
+        await interaction.response.send_message(
+            "No working ticket right now. " + (client.stopped_reason or ""), ephemeral=True)
+        return
+    pid = find_tracked(player)
+    if not pid:
+        try:
+            pid = str(uuid.UUID(player.strip()))
+        except ValueError:
+            await interaction.response.send_message(
+                "That's not a tracked name or a profile ID.", ephemeral=True)
+            return
+    now = time.time()
+    if now - last_match_call < MIN_GAP:
+        await interaction.response.send_message(
+            "Please wait a few seconds before trying /match again.", ephemeral=True)
+        return
+    last_match_call = now
+
+    await interaction.response.defer(ephemeral=True)
+    auth, session_id, app_id = client.ubi
+    try:
+        payload = await asyncio.to_thread(sp.fetch_match_state, pid, auth, session_id, app_id)
+    except sp.AuthError:
+        await interaction.followup.send(
+            "Ubisoft refused this route (401/403). This may not be allowed with a browser "
+            "ticket, separately from the regular tracking, which still works.", ephemeral=True)
+        return
+    except sp.RetryLater:
+        await interaction.followup.send("Ubisoft is busy right now. Try again shortly.",
+                                        ephemeral=True)
+        return
+    except RuntimeError as e:
+        await interaction.followup.send("Unexpected reply from Ubisoft: " + str(e)[:200],
+                                        ephemeral=True)
+        return
+
+    guesses = sp.guess_match_players(payload)
+    lines = ["**EXPERIMENTAL** -- the shape of this reply is not documented, so this is a best "
+             "guess, not a confirmed roster."]
+    if guesses:
+        seen = set()
+        for name, pid_found in guesses:
+            if pid_found in seen:
+                continue
+            seen.add(pid_found)
+            lines.append("- " + name)
+    else:
+        lines.append("No player names were recognized in the reply (may still be in there "
+                     "under different field names -- see the attached file).")
+
+    path = os.path.join(FOLDER, "match_state_" + pid[:8] + ".json")
+    try:
+        with open(path, "w", encoding="utf-8") as f:
+            json.dump(payload, f, indent=2)
+        await interaction.followup.send("\n".join(lines)[:1900],
+                                        file=discord.File(path), ephemeral=True)
+    except OSError:
+        await interaction.followup.send("\n".join(lines)[:1900], ephemeral=True)
 
 
 @client.tree.command(name="tracking", description="List the players being tracked")
