@@ -1,7 +1,8 @@
 """Siege presence Discord bot (slash commands).
 
 Type these in a server channel:
-    /track profile_id [name]  -> posts one embed in this channel and keeps editing it
+    /track player [name]  -> player can be a Ubisoft username OR a profile ID.
+                             Posts one embed in this channel and keeps editing it
     /untrack player           -> stops tracking (profile ID or name) and deletes that embed
     /tracking                 -> lists what is being tracked
 
@@ -34,6 +35,7 @@ from datetime import datetime, timezone
 from typing import Optional
 
 import discord
+import requests
 from discord import app_commands
 
 import siege_presence as sp
@@ -48,6 +50,68 @@ DATA_DIR = os.environ.get("DATA_DIR", "").strip() or FOLDER
 DATA_FILE = os.path.join(DATA_DIR, "tracked.json")
 TICKET_FILE = os.path.join(DATA_DIR, "ticket.txt")
 TICKET_CHECK_GAP = 10  # seconds between checks of ticket.txt while waiting for a fresh one
+
+NAME_LOOKUP_URL = "https://public-ubiservices.ubi.com/v3/profiles"
+
+
+def lookup_profile_by_name(name, auth, session_id, app_id):
+    """UNTESTED: looks up a Ubisoft username and returns (profile_id, exact_name), or None.
+
+    The route and field names are from reading other people's client code, not from a real
+    reply. Returns None if the name is not found, Ubisoft refuses the route, or the reply has an
+    unexpected shape. Only raises sp.AuthError / sp.RetryLater, like the other lookups.
+    """
+    headers = {
+        "Authorization": auth,
+        "Ubi-SessionId": session_id,
+        "Ubi-AppId": app_id,
+        "Ubi-RequestedPlatformType": "uplay",
+        "Ubi-LocaleCode": "en-US",
+        "User-Agent": "Mozilla/5.0",
+        "Content-Type": "application/json",
+    }
+    platform_app_id = os.environ.get("UBI_PLATFORM_APP_ID", "").strip()
+    if platform_app_id:
+        headers["x-platform-appid"] = platform_app_id
+    try:
+        r = requests.get(NAME_LOOKUP_URL,
+                         params={"nameOnPlatform": name, "platformType": "uplay"},
+                         headers=sp.clean(headers), timeout=20)
+    except requests.RequestException:
+        raise sp.RetryLater()
+    if r.status_code in (401, 403):
+        raise sp.AuthError()
+    if r.status_code == 429:
+        try:
+            wait = int(r.headers.get("Retry-After", ""))
+        except ValueError:
+            wait = None
+        raise sp.RetryLater(wait)
+    if r.status_code >= 500:
+        raise sp.RetryLater()
+    if r.status_code != 200:
+        return None
+    try:
+        data = r.json()
+    except ValueError:
+        return None
+    profiles = data.get("profiles") if isinstance(data, dict) else None
+    if not profiles or not isinstance(profiles, list):
+        return None
+    wanted = name.strip().lower()
+    chosen = None
+    for item in profiles:
+        if isinstance(item, dict) and str(item.get("nameOnPlatform") or "").lower() == wanted:
+            chosen = item
+            break
+    if chosen is None:
+        return None
+    raw_id = chosen.get("profileId") or chosen.get("userId")
+    try:
+        pid = str(uuid.UUID(str(raw_id)))
+    except ValueError:
+        return None
+    return pid, str(chosen.get("nameOnPlatform") or name).strip()
 
 
 class SiegeBot(discord.Client):
@@ -286,26 +350,24 @@ client = SiegeBot()
 
 # ---------- the slash commands ----------
 @client.tree.command(name="track", description="Track a Rainbow Six Siege player's status in this channel")
-@app_commands.describe(profile_id="The player's Ubisoft profile ID (a UUID)",
-                       name="Name to show on the embed (optional; looked up automatically if left blank)")
+@app_commands.describe(player="The player's Ubisoft username, or their profile ID (a UUID)",
+                       name="Name to show on the embed (optional; the username is used if left blank)")
 @app_commands.default_permissions(manage_guild=True)
 @app_commands.guild_only()
-async def track(interaction: discord.Interaction, profile_id: str, name: Optional[str] = None):
+async def track(interaction: discord.Interaction, player: str, name: Optional[str] = None):
+    text = player.strip()
+    pid = None
+    looked_up_name = ""
     try:
-        pid = str(uuid.UUID(profile_id.strip()))
+        pid = str(uuid.UUID(text))
     except ValueError:
-        await interaction.response.send_message(
-            "That does not look like a profile ID. It should look like "
-            "3454fe33-296a-4a32-b308-cef6957b99e0.", ephemeral=True)
-        return
+        pass
+
     if client.stopped_reason:
         await interaction.response.send_message(
             "Tracking is paused: " + client.stopped_reason
             + " Paste a fresh ticket into ticket.txt and save it; this will start working on its own.",
             ephemeral=True)
-        return
-    if pid in client.tracked:
-        await interaction.response.send_message("That player is already being tracked.", ephemeral=True)
         return
     if len(client.tracked) >= MAX_TRACKED:
         await interaction.response.send_message(
@@ -316,7 +378,39 @@ async def track(interaction: discord.Interaction, profile_id: str, name: Optiona
         return
 
     await interaction.response.defer(ephemeral=True)
-    display = (name or "").strip()[:40]
+
+    if pid is None:
+        # Not a profile ID, so treat it as a username and try to look it up.
+        if not text or client.ubi is None:
+            await interaction.followup.send(
+                "I need a Ubisoft username or a profile ID, and a working ticket.", ephemeral=True)
+            return
+        auth, session_id, app_id = client.ubi
+        try:
+            found = await asyncio.to_thread(lookup_profile_by_name, text, auth, session_id, app_id)
+        except sp.AuthError:
+            await interaction.followup.send(
+                "Ubisoft refused the name lookup (401/403). The ticket may have expired, or this "
+                "route may not be allowed with it. You can still use the profile ID instead.",
+                ephemeral=True)
+            return
+        except sp.RetryLater:
+            await interaction.followup.send("Ubisoft is busy right now. Try again shortly.",
+                                            ephemeral=True)
+            return
+        if not found:
+            await interaction.followup.send(
+                "I could not find a player called \"" + text[:40] + "\". Check the spelling, or use "
+                "the profile ID instead (the name lookup is untested and may not work).",
+                ephemeral=True)
+            return
+        pid, looked_up_name = found
+
+    if pid in client.tracked:
+        await interaction.followup.send("That player is already being tracked.", ephemeral=True)
+        return
+
+    display = (name or "").strip()[:40] or looked_up_name[:40]
     if not display and client.ubi:
         auth, session_id, app_id = client.ubi
         try:
