@@ -669,6 +669,73 @@ def fetch_rank(profile_id, auth, session_id, app_id):
         return None
 
 
+MATCH_STATE_URL = "https://public-ubiservices.ubi.com/v1/profiles/{profile}/matches/precise/matchstate"
+
+
+def fetch_match_state(profile_id, auth, session_id, app_id, platform="PC"):
+    """EXPERIMENT: documented endpoint, but the reply's shape is NOT documented anywhere I could
+    find, so this only fetches it -- it does not try to make sense of the reply. Same error
+    handling as the other fetch_* functions: raises AuthError on 401/403, RetryLater on
+    429/5xx/network trouble, RuntimeError on any other non-200."""
+    headers = {
+        "Authorization": auth,
+        "Ubi-SessionId": session_id,
+        "Ubi-AppId": app_id,
+        "Ubi-RequestedPlatformType": "uplay",
+        "Ubi-LocaleCode": "en-US",
+        "User-Agent": "Mozilla/5.0",
+        "Content-Type": "application/json",
+    }
+    own_profile = os.environ.get("UBI_OWN_PROFILE_ID", "").strip()
+    if own_profile:
+        headers["ubi-profileid"] = own_profile
+    url = MATCH_STATE_URL.format(profile=profile_id)
+    try:
+        r = requests.get(url, params={"platform": platform}, headers=clean(headers), timeout=20)
+    except requests.RequestException:
+        raise RetryLater()
+    if r.status_code in (401, 403):
+        raise AuthError()
+    if r.status_code == 429:
+        try:
+            wait = int(r.headers.get("Retry-After", ""))
+        except ValueError:
+            wait = None
+        raise RetryLater(wait)
+    if r.status_code >= 500:
+        raise RetryLater()
+    if r.status_code != 200:
+        raise RuntimeError("Unexpected HTTP status " + str(r.status_code) + reply_hint(r))
+    try:
+        return r.json()
+    except ValueError:
+        raise RetryLater()
+
+
+ID_LIKE_KEYS = ("profileid", "playerid", "userid")
+NAME_LIKE_KEYS = ("nameonplatform", "username", "name", "displayname", "gamertag")
+
+
+def guess_match_players(node, found=None):
+    """GUESS ONLY: walks the reply looking for dicts that have both an id-like field and a
+    name-like field, and collects (name, id) pairs. The field names are guesses, since the
+    reply's shape is not documented. May find nothing, may find junk; always check raw_text too."""
+    if found is None:
+        found = []
+    if isinstance(node, dict):
+        lower = {str(k).lower(): v for k, v in node.items()}
+        id_val = next((lower[k] for k in ID_LIKE_KEYS if k in lower and isinstance(lower[k], str)), None)
+        name_val = next((lower[k] for k in NAME_LIKE_KEYS if k in lower and isinstance(lower[k], str)), None)
+        if id_val and name_val:
+            found.append((name_val, id_val))
+        for value in node.values():
+            guess_match_players(value, found)
+    elif isinstance(node, list):
+        for value in node:
+            guess_match_players(value, found)
+    return found
+
+
 def main():
     args = [a for a in sys.argv[1:] if not a.startswith("--")]
     flags = [a for a in sys.argv[1:] if a.startswith("--")]
