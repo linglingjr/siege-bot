@@ -41,8 +41,12 @@ import siege_presence as sp
 MAX_TRACKED = 5   # keeps the Ubisoft request small and the channel tidy
 MIN_GAP = 30      # seconds between Ubisoft requests, never lower
 FOLDER = os.path.dirname(os.path.abspath(__file__))
-DATA_FILE = os.path.join(FOLDER, "tracked.json")
-TICKET_FILE = os.path.join(FOLDER, "ticket.txt")
+# DATA_DIR is where ticket.txt and tracked.json live. Locally this is just the script's own
+# folder. On a host like Railway, set DATA_DIR to a mounted volume's path so both files survive
+# a restart or redeploy; otherwise a redeploy wipes the ticket and the /track list.
+DATA_DIR = os.environ.get("DATA_DIR", "").strip() or FOLDER
+DATA_FILE = os.path.join(DATA_DIR, "tracked.json")
+TICKET_FILE = os.path.join(DATA_DIR, "ticket.txt")
 TICKET_CHECK_GAP = 10  # seconds between checks of ticket.txt while waiting for a fresh one
 
 
@@ -283,7 +287,7 @@ client = SiegeBot()
 # ---------- the slash commands ----------
 @client.tree.command(name="track", description="Track a Rainbow Six Siege player's status in this channel")
 @app_commands.describe(profile_id="The player's Ubisoft profile ID (a UUID)",
-                       name="Name to show on the embed (optional)")
+                       name="Name to show on the embed (optional; looked up automatically if left blank)")
 @app_commands.default_permissions(manage_guild=True)
 @app_commands.guild_only()
 async def track(interaction: discord.Interaction, profile_id: str, name: Optional[str] = None):
@@ -312,7 +316,16 @@ async def track(interaction: discord.Interaction, profile_id: str, name: Optiona
         return
 
     await interaction.response.defer(ephemeral=True)
-    display = (name or "").strip()[:40] or ("Player " + pid[:8])
+    display = (name or "").strip()[:40]
+    if not display and client.ubi:
+        auth, session_id, app_id = client.ubi
+        try:
+            looked_up = await asyncio.to_thread(sp.fetch_profile_name, pid, auth, session_id, app_id)
+            if looked_up:
+                display = looked_up[:40]
+        except (sp.AuthError, sp.RetryLater):
+            pass  # not fatal here: fall through to the "Player xxxxxxxx" fallback below
+    display = display or ("Player " + pid[:8])
     entry = {"name": display, "channel_id": 0, "message_id": 0,
              "status": None, "since": time.time(), "checked": None}
     try:
@@ -340,8 +353,15 @@ def find_tracked(text):
     return None
 
 
+async def tracked_name_choices(interaction: discord.Interaction, current: str):
+    current = current.strip().lower()
+    matches = [(pid, e) for pid, e in client.tracked.items() if current in e["name"].lower()]
+    return [app_commands.Choice(name=e["name"][:100], value=pid) for pid, e in matches[:25]]
+
+
 @client.tree.command(name="untrack", description="Stop tracking a player and delete their embed")
-@app_commands.describe(player="The player's profile ID or the name you gave")
+@app_commands.describe(player="Pick from the list of currently tracked players")
+@app_commands.autocomplete(player=tracked_name_choices)
 @app_commands.default_permissions(manage_guild=True)
 @app_commands.guild_only()
 async def untrack(interaction: discord.Interaction, player: str):
