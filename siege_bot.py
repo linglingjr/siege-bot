@@ -222,8 +222,31 @@ def activity_lines(status, kind):
     return parts[0].upper(), " \u00B7 ".join(parts[1:]).upper()
 
 
-def build_board_image(rows, avatar_cache):
-    """Draws the dark status table and returns it as PNG bytes. Runs in a worker thread."""
+def paste_avatar(img, x, y, size, row, avatar_cache, radius):
+    """Puts a player's rounded profile picture (or a letter tile if there is none) on the image."""
+    data = get_avatar(row["pid"], avatar_cache)
+    tile = None
+    if data:
+        try:
+            tile = Image.open(io.BytesIO(data)).convert("RGB").resize((size, size))
+        except Exception:
+            tile = None
+    if tile is None:
+        tile = Image.new("RGB", (size, size), (45, 18, 22))
+        ImageDraw.Draw(tile).text((size // 2, size // 2), row["name"][:1].upper(),
+                                  fill=WHITE, font=get_font(int(size * 0.48), True), anchor="mm")
+    mask = Image.new("L", (size, size), 0)
+    ImageDraw.Draw(mask).rounded_rectangle([0, 0, size - 1, size - 1], radius=radius, fill=255)
+    img.paste(tile, (x, y), mask)
+
+
+BIG_MAX_ROWS = 4     # up to this many players: the big, roomy table
+CARD_W = 560         # compact layout: width of one column
+CARD_H = 76
+CARD_HEAD_H = 46
+
+
+def build_big_image(rows, avatar_cache):
     height = HEAD_H + ROW_H * len(rows) + 6
     img = Image.new("RGB", (IMG_W, height), BG)
     d = ImageDraw.Draw(img)
@@ -240,20 +263,7 @@ def build_board_image(rows, avatar_cache):
         d.rectangle([0, top, 5, bottom], fill=colour)
 
         ax, ay = 24, top + (ROW_H - 4 - AVATAR_SIZE) // 2
-        data = get_avatar(row["pid"], avatar_cache)
-        tile = None
-        if data:
-            try:
-                tile = Image.open(io.BytesIO(data)).convert("RGB").resize((AVATAR_SIZE, AVATAR_SIZE))
-            except Exception:
-                tile = None
-        if tile is None:
-            tile = Image.new("RGB", (AVATAR_SIZE, AVATAR_SIZE), (45, 18, 22))
-            ImageDraw.Draw(tile).text((AVATAR_SIZE // 2, AVATAR_SIZE // 2), row["name"][:1].upper(),
-                                      fill=WHITE, font=get_font(40, True), anchor="mm")
-        mask = Image.new("L", (AVATAR_SIZE, AVATAR_SIZE), 0)
-        ImageDraw.Draw(mask).rounded_rectangle([0, 0, AVATAR_SIZE - 1, AVATAR_SIZE - 1], radius=8, fill=255)
-        img.paste(tile, (ax, ay), mask)
+        paste_avatar(img, ax, ay, AVATAR_SIZE, row, avatar_cache, 8)
 
         tx = ax + AVATAR_SIZE + 18
         name_font = fit_font(d, row["name"], 34, ACT_X - tx - 16, bold=True)
@@ -262,15 +272,68 @@ def build_board_image(rows, avatar_cache):
 
         big, small = row["big"], row["small"]
         y = top + 14
-        d.text((ACT_X, y), big, fill=WHITE, font=fit_font(d, big, 28, IMG_W - ACT_X - 20, bold=(row["kind"] != "unknown")))
+        d.text((ACT_X, y), big, fill=WHITE,
+               font=fit_font(d, big, 28, IMG_W - ACT_X - 20, bold=(row["kind"] != "unknown")))
         y += 40
         if small:
             d.text((ACT_X, y), small, fill=SOFT, font=fit_font(d, small, 24, IMG_W - ACT_X - 20))
         d.text((ACT_X, bottom - 36), row["time"], fill=GREY, font=get_font(22))
-
     out = io.BytesIO()
     img.save(out, format="PNG")
     return out.getvalue()
+
+
+def build_compact_image(rows, avatar_cache):
+    """Many players: smaller cards in 2 (or 3) columns, so the picture is wide, not tall.
+    Discord shrinks tall pictures a lot, which makes the text too small to read."""
+    cols = 2 if len(rows) <= 16 else 3
+    per_col = -(-len(rows) // cols)          # rows in each column, filled top to bottom
+    width = CARD_W * cols
+    height = CARD_HEAD_H + per_col * CARD_H + 4
+    img = Image.new("RGB", (width, height), BG)
+    d = ImageDraw.Draw(img)
+    head_font = get_font(22)
+    av = 56
+    name_x_off = 14 + av + 12
+    act_off = 262
+    for c in range(cols):
+        x0 = c * CARD_W
+        d.text((x0 + name_x_off, 11), "Player", fill=HEAD_COLOUR, font=head_font)
+        d.text((x0 + act_off + 14, 11), "Activity", fill=HEAD_COLOUR, font=head_font)
+    d.rectangle([0, CARD_HEAD_H - 4, width, CARD_HEAD_H - 2], fill=ACCENT)
+
+    for i, row in enumerate(rows):
+        c, r = divmod(i, per_col)
+        x0 = c * CARD_W
+        top = CARD_HEAD_H + r * CARD_H
+        bottom = top + CARD_H - 4
+        colour = STATE_COLOUR[row["kind"]]
+        d.rectangle([x0, top, x0 + CARD_W - 6, bottom], fill=ROW_BG)
+        d.rectangle([x0, top, x0 + 4, bottom], fill=colour)
+        paste_avatar(img, x0 + 14, top + (CARD_H - 4 - av) // 2, av, row, avatar_cache, 6)
+
+        nx = x0 + name_x_off
+        d.text((nx, top + 8), row["name"], fill=WHITE,
+               font=fit_font(d, row["name"], 26, act_off - name_x_off - 10, bold=True))
+        d.text((nx, top + 42), STATE_LABEL[row["kind"]], fill=colour, font=get_font(21))
+
+        ax_ = x0 + act_off + 14
+        room = CARD_W - act_off - 30
+        d.text((ax_, top + 6), row["big"], fill=WHITE,
+               font=fit_font(d, row["big"], 22, room, bold=(row["kind"] != "unknown")))
+        if row["small"]:
+            d.text((ax_, top + 30), row["small"], fill=SOFT, font=fit_font(d, row["small"], 19, room))
+        d.text((ax_, top + 50), row["time"], fill=GREY, font=get_font(18))
+    out = io.BytesIO()
+    img.save(out, format="PNG")
+    return out.getvalue()
+
+
+def build_board_image(rows, avatar_cache):
+    """Draws the dark status table and returns it as PNG bytes. Runs in a worker thread."""
+    if len(rows) <= BIG_MAX_ROWS:
+        return build_big_image(rows, avatar_cache)
+    return build_compact_image(rows, avatar_cache)
 
 
 def local_time_text(ts):
