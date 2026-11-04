@@ -31,6 +31,7 @@ ticket or token inside it). The script never prints the ticket or the bot token.
 import asyncio
 import json
 import os
+import re
 import sys
 import time
 import uuid
@@ -115,6 +116,46 @@ def lookup_profile_by_name(name, auth, session_id, app_id):
     except ValueError:
         return None
     return pid, str(chosen.get("nameOnPlatform") or name).strip()
+
+
+STATE_EMOJI = {"match": "\U0001F534", "queue": "\U0001F7E0", "lobby": "\U0001F7E2",
+               "unknown": "\u26AB", "wait": "\u23F3"}
+ROUND_RE = re.compile(r"round\s*(\d+)\s*/\s*(\d+)", re.IGNORECASE)
+
+
+def classify(status):
+    """Sorts Ubisoft's activity text into match / queue / lobby / unknown / wait."""
+    low = (status or "").lower()
+    if not low or low.startswith("waiting"):
+        return "wait"
+    if low.startswith("unknown"):
+        return "unknown"
+    if low.startswith("in lobby") or "menu" in low or low.startswith("in lobby"):
+        return "lobby"
+    if "queu" in low or "searching" in low or "matchmaking" in low:
+        return "queue"
+    return "match"
+
+
+def progress_bar(text):
+    """'Ranked - Round 3/6' -> '\u25B0\u25B0\u25B0\u25B1\u25B1\u25B1', or '' if there is no round number."""
+    found = ROUND_RE.search(text or "")
+    if not found:
+        return ""
+    now, total = int(found.group(1)), int(found.group(2))
+    if total <= 0 or total > 20:
+        return ""
+    now = min(max(now, 0), total)
+    return "\u25B0" * now + "\u25B1" * (total - now)
+
+
+def pretty_status(text):
+    """Bolds the first part (like the game mode) and tidies the dash."""
+    parts = [p.strip() for p in str(text).split(" - ") if p.strip()]
+    if not parts:
+        return str(text)
+    parts[0] = "**" + parts[0] + "**"
+    return " \u00B7 ".join(parts)
 
 
 class SiegeBot(discord.Client):
@@ -220,38 +261,57 @@ class SiegeBot(discord.Client):
     # ---------- the embed ----------
     def make_embed(self, stopped=""):
         entries = list(self.tracked.values())
-        statuses = [(e["status"] or "").lower() for e in entries]
+        kinds = [classify(e["status"]) for e in entries]
         if stopped:
-            colour = discord.Colour.dark_grey()
-        elif any(s.startswith("in ") and not s.startswith("in lobby") for s in statuses):
-            colour = discord.Colour.red()
-        elif any(s.startswith("queuing") for s in statuses):
-            colour = discord.Colour.orange()
-        elif any(s.startswith("in lobby") for s in statuses):
-            colour = discord.Colour.green()
+            colour = discord.Colour(0x7F8C8D)
+        elif "match" in kinds:
+            colour = discord.Colour(0xE74C3C)
+        elif "queue" in kinds:
+            colour = discord.Colour(0xF39C12)
+        elif "lobby" in kinds:
+            colour = discord.Colour(0x2ECC71)
         elif entries:
-            colour = discord.Colour.light_grey()
+            colour = discord.Colour(0x95A5A6)
         else:
-            colour = discord.Colour.blurple()
-        embed = discord.Embed(title="Rainbow Six Siege: player status", colour=colour)
-        notes = []
+            colour = discord.Colour(0x5865F2)
+        embed = discord.Embed(title="\U0001F3AE  Rainbow Six Siege  \u00B7  Live Status", colour=colour)
+
+        lines = []
+        summary = []
+        for kind, label in (("match", "in a match"), ("queue", "queuing"), ("lobby", "in lobby")):
+            count = kinds.count(kind)
+            if count:
+                summary.append(STATE_EMOJI[kind] + " **" + str(count) + "** " + label)
+        if summary:
+            lines.append("   ".join(summary))
         if not entries:
-            notes.append("Nobody is being tracked. Use /track to add someone.")
-        if any(s.startswith("unknown") for s in statuses):
-            notes.append("Unknown does not mean offline. Privacy settings can hide status.")
-        if notes:
-            embed.description = "\n".join(notes)[:4000]
-        for e in entries:
-            value = e["status"] or "Waiting for the first check..."
-            if e["status"]:
-                value += "\nChanged <t:%d:R>" % int(e["since"])
-            embed.add_field(name=e["name"][:256], value=value[:1024], inline=False)
+            lines.append("Nobody is being tracked. Use /track to add someone.")
+        if "unknown" in kinds:
+            lines.append("*Unknown does not mean offline. Privacy settings can hide status.*")
+        if lines:
+            embed.description = "\n".join(lines)[:4000]
+
+        for e, kind in zip(entries, kinds):
+            status = e["status"]
+            if not status:
+                value = "Waiting for the first check..."
+            elif kind == "unknown":
+                value = "Unknown (no active Siege activity found)"
+            else:
+                value = pretty_status(status)
+                bar = progress_bar(status)
+                if bar:
+                    value += "\n" + bar
+            if status:
+                value += "\n\u23F1  since <t:%d:R>" % int(e["since"])
+            embed.add_field(name=STATE_EMOJI[kind] + "  " + e["name"][:200],
+                            value=value[:1024], inline=False)
         if stopped:
-            embed.add_field(name="Tracking stopped", value=stopped[:1000], inline=False)
+            embed.add_field(name="\u26D4  Tracking stopped", value=stopped[:1000], inline=False)
         checked = [e["checked"] for e in entries if e["checked"]]
         if checked:
             embed.timestamp = datetime.fromtimestamp(max(checked), tz=timezone.utc)
-            embed.set_footer(text="Last checked")
+        embed.set_footer(text="Updates about every " + str(self.poll) + "s  \u00B7  Last checked")
         return embed
 
     async def render_board(self, stopped=""):
