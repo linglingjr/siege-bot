@@ -54,7 +54,7 @@ from PIL import Image, ImageDraw, ImageFont
 
 import siege_presence as sp
 
-MAX_TRACKED = 5   # keeps the Ubisoft request small and the channel tidy
+MAX_BUTTONS = 25  # Discord allows at most 25 buttons under one message
 # UNTESTED guess: Ubisoft's public profile picture address. If it is wrong, Discord simply shows no picture.
 AVATAR_URL = "https://ubisoft-avatars.akamaized.net/{pid}/default_146_146.png"
 NOTIFY_DELETE_AFTER = 30   # seconds before a queue ping deletes itself
@@ -445,7 +445,7 @@ class SiegeBot(discord.Client):
         if not self.tracked:
             return None
         view = discord.ui.View(timeout=None)
-        for pid, e in self.tracked.items():
+        for pid, e in list(self.tracked.items())[:MAX_BUTTONS]:
             view.add_item(NotifyButton(pid, e["name"], len(e["notify"])))
         return view
 
@@ -727,10 +727,6 @@ async def track(interaction: discord.Interaction, player: str, name: Optional[st
             "Tracking is paused: " + client.stopped_reason
             + " Paste a fresh ticket into ticket.txt and save it; this will start working on its own.",
             ephemeral=True)
-        return
-    if len(client.tracked) >= MAX_TRACKED:
-        await interaction.response.send_message(
-            "The limit is " + str(MAX_TRACKED) + " tracked players. Use /untrack first.", ephemeral=True)
         return
     if interaction.channel is None:
         await interaction.response.send_message("I cannot see this channel.", ephemeral=True)
