@@ -2,8 +2,11 @@
 
 Type these in a server channel:
     /track player [name]  -> player can be a Ubisoft username OR a profile ID.
-                             Posts one embed in this channel and keeps editing it
-    /untrack player           -> stops tracking (profile ID or name) and deletes that embed
+                             Everyone is shown in ONE embed message. The first /track posts it
+                             in that channel; later /track commands add a person to the same
+                             message and keep editing it
+    /untrack player           -> stops tracking (profile ID or name) and removes them from the
+                             embed (the message is deleted when nobody is left)
     /tracking                 -> lists what is being tracked
 
 The ticket lives in ticket.txt, next to this script, not in run_bot.bat. The first time you run
@@ -118,7 +121,9 @@ class SiegeBot(discord.Client):
     def __init__(self):
         super().__init__(intents=discord.Intents.default())  # no privileged intents needed
         self.tree = app_commands.CommandTree(self)
-        self.tracked = {}          # profile id -> info about that player's embed
+        self.tracked = {}          # profile id -> {name, status, since, checked}
+        self.board = None          # {"channel_id", "message_id"} of the ONE shared embed
+        self.legacy = []           # old one-embed-per-player messages, deleted once at start
         self.stopped_reason = ""   # set when Ubisoft refuses; cleared once ticket.txt changes
         self.waiting_for_ticket = False
         self.wake = None
@@ -136,21 +141,44 @@ class SiegeBot(discord.Client):
                 data = json.load(f)
         except (OSError, ValueError):
             return
-        for item in data if isinstance(data, list) else []:
+        players = []
+        if isinstance(data, dict):
+            players = data.get("players") or []
+            board = data.get("board")
+            if isinstance(board, dict):
+                try:
+                    self.board = {"channel_id": int(board["channel_id"]),
+                                  "message_id": int(board["message_id"])}
+                except (KeyError, ValueError, TypeError):
+                    self.board = None
+        elif isinstance(data, list):
+            # Old format: one message per player. The first message becomes the shared embed,
+            # the rest are deleted when the bot starts.
+            players = data
+            for item in data:
+                try:
+                    ref = {"channel_id": int(item["channel_id"]), "message_id": int(item["message_id"])}
+                except (KeyError, ValueError, TypeError):
+                    continue
+                if self.board is None:
+                    self.board = ref
+                else:
+                    self.legacy.append(ref)
+        for item in players if isinstance(players, list) else []:
             try:
                 pid = str(uuid.UUID(str(item["profile_id"])))
                 self.tracked[pid] = {
                     "name": str(item.get("name") or "Tracked player")[:40],
-                    "channel_id": int(item["channel_id"]),
-                    "message_id": int(item["message_id"]),
                     "status": None, "since": time.time(), "checked": None,
                 }
             except (KeyError, ValueError, TypeError):
                 continue
+        if isinstance(data, list):
+            self.save()
 
     def save(self):
-        data = [{"profile_id": pid, "name": e["name"], "channel_id": e["channel_id"],
-                 "message_id": e["message_id"]} for pid, e in self.tracked.items()]
+        data = {"board": self.board,
+                "players": [{"profile_id": pid, "name": e["name"]} for pid, e in self.tracked.items()]}
         try:
             with open(DATA_FILE, "w", encoding="utf-8") as f:
                 json.dump(data, f, indent=2)
@@ -177,56 +205,80 @@ class SiegeBot(discord.Client):
             for guild in self.guilds:
                 await self.sync_commands(guild)
             print(sp.stamp() + "  Bot is online. Tracking " + str(len(self.tracked)) + " player(s).")
+            for ref in self.legacy:
+                try:
+                    channel = self.get_channel(ref["channel_id"]) or await self.fetch_channel(ref["channel_id"])
+                    await channel.get_partial_message(ref["message_id"]).delete()
+                except discord.HTTPException:
+                    pass  # already gone, or no permission: not a problem
+            self.legacy = []
+            await self.render_board()
 
     async def on_guild_join(self, guild):
         await self.sync_commands(guild)
 
     # ---------- the embed ----------
-    def make_embed(self, entry, stopped=""):
-        status = entry["status"] or "Waiting for the first check..."
-        low = status.lower()
+    def make_embed(self, stopped=""):
+        entries = list(self.tracked.values())
+        statuses = [(e["status"] or "").lower() for e in entries]
         if stopped:
             colour = discord.Colour.dark_grey()
-        elif low.startswith("queuing"):
-            colour = discord.Colour.orange()
-        elif low.startswith("in lobby"):
-            colour = discord.Colour.green()
-        elif low.startswith("in "):
+        elif any(s.startswith("in ") and not s.startswith("in lobby") for s in statuses):
             colour = discord.Colour.red()
-        elif low.startswith("unknown") or low.startswith("waiting"):
+        elif any(s.startswith("queuing") for s in statuses):
+            colour = discord.Colour.orange()
+        elif any(s.startswith("in lobby") for s in statuses):
+            colour = discord.Colour.green()
+        elif entries:
             colour = discord.Colour.light_grey()
         else:
             colour = discord.Colour.blurple()
-        embed = discord.Embed(title=entry["name"], description=status[:4000], colour=colour)
-        if entry["status"]:
-            embed.add_field(name="Last change", value="<t:%d:R>" % int(entry["since"]))
-        if low.startswith("unknown"):
-            embed.add_field(name="Note", inline=False,
-                            value="Unknown does not mean offline. Privacy settings can hide status.")
+        embed = discord.Embed(title="Rainbow Six Siege: player status", colour=colour)
+        notes = []
+        if not entries:
+            notes.append("Nobody is being tracked. Use /track to add someone.")
+        if any(s.startswith("unknown") for s in statuses):
+            notes.append("Unknown does not mean offline. Privacy settings can hide status.")
+        if notes:
+            embed.description = "\n".join(notes)[:4000]
+        for e in entries:
+            value = e["status"] or "Waiting for the first check..."
+            if e["status"]:
+                value += "\nChanged <t:%d:R>" % int(e["since"])
+            embed.add_field(name=e["name"][:256], value=value[:1024], inline=False)
         if stopped:
             embed.add_field(name="Tracking stopped", value=stopped[:1000], inline=False)
-        if entry["checked"]:
-            embed.timestamp = datetime.fromtimestamp(entry["checked"], tz=timezone.utc)
+        checked = [e["checked"] for e in entries if e["checked"]]
+        if checked:
+            embed.timestamp = datetime.fromtimestamp(max(checked), tz=timezone.utc)
             embed.set_footer(text="Last checked")
         return embed
 
-    async def render(self, pid, stopped=""):
-        entry = self.tracked.get(pid)
-        if not entry:
+    async def render_board(self, stopped=""):
+        """Edits the one shared embed. If its message was deleted, posts a fresh one there."""
+        if not self.board:
             return
+        embed = self.make_embed(stopped)
+        cid, mid = self.board["channel_id"], self.board["message_id"]
         try:
-            channel = self.get_channel(entry["channel_id"]) or await self.fetch_channel(entry["channel_id"])
-            await channel.get_partial_message(entry["message_id"]).edit(embed=self.make_embed(entry, stopped))
+            channel = self.get_channel(cid) or await self.fetch_channel(cid)
+            await channel.get_partial_message(mid).edit(embed=embed)
         except discord.NotFound:
-            print(sp.stamp() + "  The message or channel for " + entry["name"]
-                  + " was deleted, so it is no longer tracked.")
-            self.tracked.pop(pid, None)
-            self.save()
+            try:
+                channel = self.get_channel(cid) or await self.fetch_channel(cid)
+                message = await channel.send(embed=embed)
+                self.board = {"channel_id": message.channel.id, "message_id": message.id}
+                self.save()
+                print(sp.stamp() + "  The embed was deleted, so a new one was posted.")
+            except discord.HTTPException:
+                print(sp.stamp() + "  The embed's message or channel is gone. Use /track to "
+                      "post a new one.")
+                self.board = None
+                self.save()
         except discord.Forbidden:
-            print(sp.stamp() + "  No permission to edit the message for " + entry["name"] + ".")
+            print(sp.stamp() + "  No permission to edit the embed.")
         except discord.HTTPException as e:
-            print(sp.stamp() + "  Could not update the message for " + entry["name"]
-                  + " (HTTP " + str(e.status) + ").")
+            print(sp.stamp() + "  Could not update the embed (HTTP " + str(e.status) + ").")
 
     # ---------- ticket.txt ----------
     def ticket_file_mtime(self):
@@ -266,8 +318,7 @@ class SiegeBot(discord.Client):
         self.stopped_reason = reason
         self.waiting_for_ticket = True
         print(sp.stamp() + "  " + reason + " Waiting for a fresh ticket in ticket.txt.")
-        for pid in list(self.tracked):
-            await self.render(pid, stopped=reason + " Paste a fresh ticket into ticket.txt and save it.")
+        await self.render_board(stopped=reason + " Paste a fresh ticket into ticket.txt and save it.")
 
     async def poll_loop(self):
         await self.wait_until_ready()
@@ -342,7 +393,7 @@ class SiegeBot(discord.Client):
                     entry["since"] = now
                     print(sp.stamp() + "  " + entry["name"] + ": " + status)
                 entry["checked"] = now
-                await self.render(pid)
+            await self.render_board()
 
 
 client = SiegeBot()
@@ -420,23 +471,32 @@ async def track(interaction: discord.Interaction, player: str, name: Optional[st
         except (sp.AuthError, sp.RetryLater):
             pass  # not fatal here: fall through to the "Player xxxxxxxx" fallback below
     display = display or ("Player " + pid[:8])
-    entry = {"name": display, "channel_id": 0, "message_id": 0,
-             "status": None, "since": time.time(), "checked": None}
-    try:
-        message = await interaction.channel.send(embed=client.make_embed(entry))
-    except discord.HTTPException:
+    client.tracked[pid] = {"name": display, "status": None, "since": time.time(), "checked": None}
+
+    if client.board is None:
+        # First player (or the old embed is gone): post the one shared embed in this channel.
+        try:
+            message = await interaction.channel.send(embed=client.make_embed())
+        except discord.HTTPException:
+            client.tracked.pop(pid, None)
+            await interaction.followup.send(
+                "I could not post here. Check that the bot has View Channel, Send Messages and "
+                "Embed Links in this channel.", ephemeral=True)
+            return
+        client.board = {"channel_id": message.channel.id, "message_id": message.id}
+        client.save()
+        client.wake.set()
         await interaction.followup.send(
-            "I could not post here. Check that the bot has View Channel, Send Messages and "
-            "Embed Links in this channel.", ephemeral=True)
+            "Tracking " + display + ". The embed will update about every " + str(client.poll)
+            + " seconds.", ephemeral=True)
         return
-    entry["channel_id"] = message.channel.id
-    entry["message_id"] = message.id
-    client.tracked[pid] = entry
+
     client.save()
+    await client.render_board()
     client.wake.set()
     await interaction.followup.send(
-        "Tracking " + display + ". The embed will update about every " + str(client.poll)
-        + " seconds.", ephemeral=True)
+        "Added " + display + " to the embed in <#" + str(client.board["channel_id"]) + ">.",
+        ephemeral=True)
 
 
 def find_tracked(text):
@@ -465,12 +525,19 @@ async def untrack(interaction: discord.Interaction, player: str):
                                                 ephemeral=True)
         return
     entry = client.tracked.pop(pid)
-    client.save()
-    try:
-        channel = client.get_channel(entry["channel_id"]) or await client.fetch_channel(entry["channel_id"])
-        await channel.get_partial_message(entry["message_id"]).delete()
-    except discord.HTTPException:
-        pass  # already gone, or no permission: not a problem
+    if not client.tracked and client.board:
+        # Nobody left: remove the embed message too.
+        board = client.board
+        client.board = None
+        try:
+            channel = client.get_channel(board["channel_id"]) or await client.fetch_channel(board["channel_id"])
+            await channel.get_partial_message(board["message_id"]).delete()
+        except discord.HTTPException:
+            pass  # already gone, or no permission: not a problem
+        client.save()
+    else:
+        client.save()
+        await client.render_board()
     await interaction.response.send_message("Stopped tracking " + entry["name"] + ".", ephemeral=True)
 
 
@@ -552,8 +619,10 @@ async def tracking(interaction: discord.Interaction):
     if not client.tracked:
         await interaction.response.send_message("Nothing is being tracked.", ephemeral=True)
         return
-    lines = ["%s in <#%d>" % (e["name"], e["channel_id"]) for e in client.tracked.values()]
+    lines = [e["name"] for e in client.tracked.values()]
     text = "\n".join(lines)
+    if client.board:
+        text += "\n\nShown in one embed in <#" + str(client.board["channel_id"]) + ">."
     if client.stopped_reason:
         text += "\n\nTracking is stopped: " + client.stopped_reason
     await interaction.response.send_message(text[:1900], ephemeral=True)
