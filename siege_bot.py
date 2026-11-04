@@ -153,14 +153,15 @@ HEAD_H = 60
 ROW_H = 134
 AVATAR_SIZE = 84
 ACT_X = 410
-BG = (19, 25, 35)
-ROW_BG = (24, 31, 44)
-HEAD_COLOUR = (176, 158, 226)
-WHITE = (240, 243, 248)
-SOFT = (200, 206, 218)
-GREY = (140, 148, 164)
-STATE_COLOUR = {"match": (61, 214, 140), "queue": (243, 156, 18), "lobby": (88, 166, 255),
-                "unknown": (140, 148, 164), "wait": (140, 148, 164)}
+BG = (8, 8, 10)
+ROW_BG = (20, 20, 24)
+HEAD_COLOUR = (230, 40, 55)
+WHITE = (245, 245, 247)
+SOFT = (205, 205, 210)
+GREY = (135, 135, 142)
+ACCENT = (200, 25, 40)
+STATE_COLOUR = {"match": (235, 40, 55), "queue": (255, 150, 40), "lobby": (240, 240, 244),
+                "unknown": (135, 135, 142), "wait": (135, 135, 142)}
 STATE_LABEL = {"match": "in match", "queue": "queuing", "lobby": "in lobby",
                "unknown": "unknown", "wait": "waiting"}
 FONT_FILES = {
@@ -229,6 +230,7 @@ def build_board_image(rows, avatar_cache):
     head_font = get_font(26)
     d.text((30, 16), "Player", fill=HEAD_COLOUR, font=head_font)
     d.text((ACT_X, 16), "Activity", fill=HEAD_COLOUR, font=head_font)
+    d.rectangle([0, HEAD_H - 4, IMG_W, HEAD_H - 2], fill=ACCENT)
 
     for i, row in enumerate(rows):
         top = HEAD_H + i * ROW_H
@@ -246,7 +248,7 @@ def build_board_image(rows, avatar_cache):
             except Exception:
                 tile = None
         if tile is None:
-            tile = Image.new("RGB", (AVATAR_SIZE, AVATAR_SIZE), (44, 54, 72))
+            tile = Image.new("RGB", (AVATAR_SIZE, AVATAR_SIZE), (45, 18, 22))
             ImageDraw.Draw(tile).text((AVATAR_SIZE // 2, AVATAR_SIZE // 2), row["name"][:1].upper(),
                                       fill=WHITE, font=get_font(40, True), anchor="mm")
         mask = Image.new("L", (AVATAR_SIZE, AVATAR_SIZE), 0)
