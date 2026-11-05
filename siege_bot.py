@@ -8,7 +8,14 @@ itself after 30 seconds.
 
 Boards are independent: every channel has its own list of players, its own message and its own
 buttons. The same player can be tracked in several channels. The bot still sends only ONE Ubisoft
-request per round, for every player on every board combined (each player once).
+presence request per round, for every player on every board combined (each player once).
+
+K/D AND W/L: every STATS_REFRESH seconds (10 minutes) the bot also asks Ubisoft's documented
+ranked-skill route for the current ranked season (all tracked players in one or two requests)
+and shows rank, K/D and win rate (W/L) on each player's row. This is UNTESTED against the real
+service. If Ubisoft refuses that route, the rows simply show no stats, the bot waits an hour
+before asking again, and presence tracking carries on as normal (it never stops tracking).
+K/D = kills / deaths and W/L = wins / (wins + losses), both for the current ranked season only.
 
 Type these in the channel you want to use:
     /track player [name]  -> player can be a Ubisoft username OR a profile ID.
@@ -17,6 +24,9 @@ Type these in the channel you want to use:
     /untrack player       -> stops tracking in THIS channel (the message is deleted when nobody
                              is left in this channel)
     /tracking             -> lists what is tracked in THIS channel
+    /ticket               -> OWNER ONLY (needs ALERT_USER_ID): opens a box where you paste a fresh
+                             ticket from your browser. The bot saves it to ticket.txt and resumes
+                             at once, with no redeploy. Nothing is posted in the channel.
 
 The ticket lives in ticket.txt, next to this script, not in run_bot.bat. The first time you run
 this, if ticket.txt does not exist yet, it is created from UBI_AUTHORIZATION in run_bot.bat (if
@@ -94,6 +104,128 @@ RELOGIN_GAP = 600         # seconds; the bot never starts a login more often tha
 NETWORK_RETRY_GAP = 60    # after a login that failed only for network/Ubisoft-busy reasons
 MAX_LOGIN_FAILURES = 3    # failed logins in a row, then automatic login is switched off
 EARLY_REFUSAL = 300       # a ticket from a login that is refused within this many seconds counts as a failed login
+
+STATS_REFRESH = 600       # seconds between K/D and W/L lookups (they change slowly)
+STATS_CHUNK = 10          # players per rank request (the route accepts a comma-separated batch)
+STATS_BACKOFF = 3600      # after Ubisoft refuses the rank route, wait this long before asking again
+
+
+class StatsRefused(Exception):
+    """Ubisoft answered the rank route with a refusal. Never contains the ticket."""
+
+
+def fetch_season_stats(pids, auth, session_id, app_id):
+    """Documented read-only route: current ranked season for up to STATS_CHUNK players at once.
+
+    UNTESTED against the real service. Returns the parsed reply. Raises StatsRefused on
+    401/403/other non-200 (the caller backs off for an hour) and sp.RetryLater on 429/5xx/network
+    trouble (the caller waits). Runs in a worker thread."""
+    headers = {
+        "Authorization": auth,
+        "Ubi-SessionId": session_id,
+        "Ubi-AppId": app_id,
+        "Ubi-RequestedPlatformType": "uplay",
+        "Ubi-LocaleCode": "en-US",
+        "User-Agent": "Mozilla/5.0",
+        "Content-Type": "application/json",
+    }
+    own_profile = os.environ.get("UBI_OWN_PROFILE_ID", "").strip()
+    if own_profile:
+        headers["ubi-profileid"] = own_profile
+    url = sp.RANK_URL.format(space=sp.SIEGE_PRIMARY_SPACE_ID)
+    try:
+        r = requests.get(url, params={"platform_families": "pc", "profile_ids": ",".join(pids)},
+                         headers=sp.clean(headers), timeout=20)
+    except requests.RequestException:
+        raise sp.RetryLater()
+    if r.status_code == 429:
+        try:
+            wait = int(r.headers.get("Retry-After", ""))
+        except ValueError:
+            wait = None
+        raise sp.RetryLater(wait)
+    if r.status_code >= 500:
+        raise sp.RetryLater()
+    if r.status_code != 200:
+        raise StatsRefused("HTTP " + str(r.status_code) + "." + sp.reply_hint(r))
+    try:
+        return r.json()
+    except ValueError:
+        raise sp.RetryLater()
+
+
+def season_stats_for(payload, pids):
+    """Reads a full_profiles reply and returns {profile id: stats} for the players it contains.
+
+    stats = {"rank": name, "rank_num": int, "kd": float or None, "wl": percent or None,
+             "wins": int, "losses": int}. The reply's exact shape is not documented, so this
+    walks the reply looking for blocks that have a "profile" with a "rank" (same approach as
+    siege_presence.rank_line) and matches them to players by profile.id. Players the reply does
+    not mention (for example because they hide their stats) are simply left out."""
+    found = sp.find_skill_profiles(payload)
+    out = {}
+    for pid in pids:
+        mine = [i for i in found
+                if str((i.get("profile") or {}).get("id") or "").lower() == pid.lower()]
+        if not mine and len(pids) == 1:
+            mine = found      # one player asked for: everything in the reply is theirs
+        if not mine:
+            continue
+        pc = [i for i in mine
+              if str(i["profile"].get("platform_family") or "pc").lower() == "pc"] or mine
+        exact = [i for i in pc if str(i["profile"].get("board_id") or "").lower() == "ranked"]
+        loose = [i for i in pc if "ranked" in str(i["profile"].get("board_id") or "").lower()]
+        item = (exact or loose or pc)[0]
+        profile = item["profile"]
+        season = item.get("season_statistics") or {}
+        outcomes = season.get("match_outcomes") or {}
+        wins, losses = sp.to_int(outcomes.get("wins")), sp.to_int(outcomes.get("losses"))
+        kills, deaths = sp.to_int(season.get("kills")), sp.to_int(season.get("deaths"))
+        out[pid] = {
+            "rank": sp.rank_name(profile.get("rank")),
+            "rank_num": sp.to_int(profile.get("rank")),
+            "kd": (kills / deaths) if deaths else None,
+            "wl": (100.0 * wins / (wins + losses)) if (wins + losses) else None,
+            "wins": wins,
+            "losses": losses,
+        }
+    return out
+
+
+def stats_text(entry, record=True):
+    """One short line like 'Gold III  ·  K/D 1.07  ·  W/L 52.4% (120-109)'. '' when unknown.
+    record=False drops the (wins-losses) part and rounds the win rate, for the compact picture."""
+    if not entry:
+        return ""
+    parts = []
+    if entry.get("rank"):
+        parts.append(entry["rank"])
+    if entry.get("kd") is not None:
+        parts.append("K/D %.2f" % entry["kd"])
+    if entry.get("wl") is not None:
+        if record:
+            parts.append("W/L %.1f%% (%d-%d)" % (entry["wl"], entry["wins"], entry["losses"]))
+        else:
+            parts.append("W/L %.0f%%" % entry["wl"])
+    return "  ·  ".join(parts)
+
+
+def normalize_ticket(raw):
+    """Cleans up a pasted ticket. Returns (auth, session_id, app_id, problem). When problem is
+    not empty the other three are empty. The problem text never contains any of the ticket."""
+    text = "".join(str(raw).split()).strip("\"'")      # drop line breaks, spaces and quotes
+    if text.lower().startswith("ubi_v1t="):            # the space after Ubi_v1 was removed above
+        text = "Ubi_v1 t=" + text[8:]
+    elif text.startswith("t="):                         # pasted without the "Ubi_v1 " part
+        text = "Ubi_v1 " + text
+    if not text.startswith("Ubi_v1 t=") or "PASTE_TICKET_HERE" in text:
+        return "", "", "", "That does not look like a ticket. It should start with Ubi_v1 t="
+    info = sp.ticket_info(text)
+    session_id, app_id = str(info.get("sid") or ""), str(info.get("aid") or "")
+    if not session_id or not app_id:
+        return "", "", "", ("I could not read a session out of that. Copy the WHOLE "
+                            "Authorization value from your browser, including the dots.")
+    return text, session_id, app_id, ""
 
 
 class LoginProblem(Exception):
@@ -323,6 +455,10 @@ CARD_HEAD_H = 46
 
 
 def build_big_image(rows, avatar_cache):
+    # A taller row (room for one more line) only when somebody has stats to show.
+    has_stats = any(r.get("stats") for r in rows)
+    ROW_H = 158 if has_stats else 134
+    shift = (ROW_H - 134) // 2          # keeps the name block centred in the taller row
     height = HEAD_H + ROW_H * len(rows) + 6
     img = Image.new("RGB", (IMG_W, height), BG)
     d = ImageDraw.Draw(img)
@@ -343,8 +479,9 @@ def build_big_image(rows, avatar_cache):
 
         tx = ax + AVATAR_SIZE + 18
         name_font = fit_font(d, row["name"], 34, ACT_X - tx - 16, bold=True)
-        d.text((tx, top + 26), row["name"], fill=WHITE, font=name_font)
-        d.text((tx, top + 26 + 46), STATE_LABEL[row["kind"]], fill=colour, font=get_font(26))
+        d.text((tx, top + 26 + shift), row["name"], fill=WHITE, font=name_font)
+        d.text((tx, top + 26 + 46 + shift), STATE_LABEL[row["kind"]], fill=colour,
+               font=get_font(26))
 
         big, small = row["big"], row["small"]
         y = top + 14
@@ -353,6 +490,16 @@ def build_big_image(rows, avatar_cache):
         y += 40
         if small:
             d.text((ACT_X, y), small, fill=SOFT, font=fit_font(d, small, 24, IMG_W - ACT_X - 20))
+        if row.get("stats"):
+            room = IMG_W - ACT_X - 20
+            for size in (24, 22, 20):               # the full line (with the W-L record) if it fits
+                line, font = row["stats"], get_font(size, True)
+                if d.textlength(line, font=font) <= room:
+                    break
+            else:                                    # otherwise the shorter line, at a bigger size
+                line = row.get("stats_short") or row["stats"]
+                font = fit_font(d, line, 24, room, bold=True)
+            d.text((ACT_X, top + 88), line, fill=WHITE, font=font)
         d.text((ACT_X, bottom - 36), row["time"], fill=GREY, font=get_font(22))
     out = io.BytesIO()
     img.save(out, format="PNG")
@@ -365,6 +512,9 @@ def build_compact_image(rows, avatar_cache):
     cols = 2 if len(rows) <= 16 else 3
     per_col = -(-len(rows) // cols)          # rows in each column, filled top to bottom
     width = CARD_W * cols
+    # Taller cards (one more line) only when somebody has stats to show.
+    CARD_H = 98 if any(r.get("stats_short") for r in rows) else 76
+    shift = (CARD_H - 76) // 2          # keeps the name block centred in a taller card
     height = CARD_HEAD_H + per_col * CARD_H + 4
     img = Image.new("RGB", (width, height), BG)
     d = ImageDraw.Draw(img)
@@ -389,9 +539,9 @@ def build_compact_image(rows, avatar_cache):
         paste_avatar(img, x0 + 14, top + (CARD_H - 4 - av) // 2, av, row, avatar_cache, 6)
 
         nx = x0 + name_x_off
-        d.text((nx, top + 8), row["name"], fill=WHITE,
+        d.text((nx, top + 8 + shift), row["name"], fill=WHITE,
                font=fit_font(d, row["name"], 26, act_off - name_x_off - 10, bold=True))
-        d.text((nx, top + 42), STATE_LABEL[row["kind"]], fill=colour, font=get_font(21))
+        d.text((nx, top + 42 + shift), STATE_LABEL[row["kind"]], fill=colour, font=get_font(21))
 
         ax_ = x0 + act_off + 14
         room = CARD_W - act_off - 30
@@ -399,7 +549,12 @@ def build_compact_image(rows, avatar_cache):
                font=fit_font(d, row["big"], 22, room, bold=(row["kind"] != "unknown")))
         if row["small"]:
             d.text((ax_, top + 30), row["small"], fill=SOFT, font=fit_font(d, row["small"], 19, room))
-        d.text((ax_, top + 50), row["time"], fill=GREY, font=get_font(18))
+        short = row.get("stats_short") or ""
+        if short:
+            d.text((ax_, top + 50), short, fill=WHITE, font=fit_font(d, short, 19, room, bold=True))
+            d.text((ax_, top + 72), row["time"], fill=GREY, font=get_font(18))
+        else:
+            d.text((ax_, top + 50), row["time"], fill=GREY, font=get_font(18))
     out = io.BytesIO()
     img.save(out, format="PNG")
     return out.getvalue()
@@ -461,6 +616,11 @@ class SiegeBot(discord.Client):
         self.presence = {}           # profile id -> {status, since, checked}, shared by all boards
         self.legacy = []           # old one-embed-per-player messages, deleted once at start
         self.avatars = {}          # profile id -> (picture bytes or None, time fetched)
+        self.stats = {}            # profile id -> season stats (see season_stats_for)
+        self.stats_checked = {}    # profile id -> when its stats were last asked for
+        self.stats_off_until = 0.0  # no rank requests before this time (after a refusal / 429)
+        self.stats_last_request = 0.0
+        self.stats_wake = None
         self.alert = None          # {"channel_id", "message_id"} of the "ticket expired" alert
         self.stopped_reason = ""   # set when Ubisoft refuses; cleared once ticket.txt changes
         self.waiting_for_ticket = False
@@ -509,6 +669,10 @@ class SiegeBot(discord.Client):
         for pid in list(self.presence):
             if pid not in keep:
                 del self.presence[pid]
+        for table in (self.stats, self.stats_checked):
+            for pid in list(table):
+                if pid not in keep:
+                    del table[pid]
 
     def stopped_text(self):
         return self.stopped_reason if self.waiting_for_ticket else ""
@@ -600,8 +764,10 @@ class SiegeBot(discord.Client):
     # ---------- start up ----------
     async def setup_hook(self):
         self.wake = asyncio.Event()
+        self.stats_wake = asyncio.Event()
         self.load()
         asyncio.create_task(self.poll_loop())
+        asyncio.create_task(self.stats_loop())
 
     async def sync_commands(self, guild):
         self.tree.copy_global_to(guild=guild)
@@ -640,8 +806,10 @@ class SiegeBot(discord.Client):
             st = self.status_for(pid)
             kind = classify(st["status"])
             big, small = activity_lines(st["status"], kind)
+            entry = self.stats.get(pid)
             rows.append({"pid": pid, "name": p["name"], "kind": kind, "big": big, "small": small,
-                         "time": local_time_text(st["since"]) if st["status"] else ""})
+                         "time": local_time_text(st["since"]) if st["status"] else "",
+                         "stats": stats_text(entry), "stats_short": stats_text(entry, record=False)})
         lines = []
         if stopped:
             lines.append("\u26D4 **Tracking stopped.** " + stopped)
@@ -650,6 +818,9 @@ class SiegeBot(discord.Client):
         else:
             lines.append("-# Updates about every " + str(self.poll) + "s  \u00B7  Unknown does not mean "
                          "offline. Privacy settings can hide status.")
+            if any(r["stats"] for r in rows):
+                lines.append("-# K/D and W/L (wins / (wins + losses)) are for the current ranked "
+                             "season, refreshed about every " + str(STATS_REFRESH // 60) + " minutes.")
         png = None
         if rows:
             png = await asyncio.to_thread(build_board_image, rows, self.avatars)
@@ -705,7 +876,8 @@ class SiegeBot(discord.Client):
         """Edits one board's message, only when something on it changed. If the message was
         deleted, posts a fresh one in the same channel."""
         sig = (stopped, tuple((pid, p["name"], self.status_for(pid)["status"],
-                               int(self.status_for(pid)["since"]), len(p["notify"]))
+                               int(self.status_for(pid)["since"]), len(p["notify"]),
+                               stats_text(self.stats.get(pid)))
                               for pid, p in board.players.items()))
         if sig == board.render_sig and not force:
             return
@@ -815,8 +987,12 @@ class SiegeBot(discord.Client):
             tail = (" Tracking is paused; the bot will try the automatic login again by itself. "
                     "If it keeps failing, check UBI_EMAIL / UBI_PASSWORD.")
         else:
-            tail = (" Tracking is paused until you put in a new one (on Railway: change "
-                    "UBI_AUTHORIZATION and redeploy).")
+            if user_id.isdigit():
+                tail = (" Tracking is paused until you put in a new one: use the **/ticket** "
+                        "command here in Discord (no redeploy needed).")
+            else:
+                tail = (" Tracking is paused until you put in a new one (change UBI_AUTHORIZATION "
+                        "and redeploy, or set ALERT_USER_ID to turn on the /ticket command).")
         text = ping + "\u26A0\uFE0F **Siege tracker needs a fresh ticket.** " + reason + tail
         try:
             channel = self.get_channel(first.channel_id) or await self.fetch_channel(first.channel_id)
@@ -904,7 +1080,7 @@ class SiegeBot(discord.Client):
         if self.can_auto_login():
             hint = "Trying the automatic login again soon, or paste a fresh ticket into ticket.txt."
         else:
-            hint = "Paste a fresh ticket into ticket.txt and save it."
+            hint = "Paste a fresh ticket with /ticket (or into ticket.txt) and save it."
         print(sp.stamp() + "  " + reason + " " + hint)
         await self.render_all(stopped=reason + " " + hint)
         await self.send_alert(reason)
@@ -913,9 +1089,104 @@ class SiegeBot(discord.Client):
         """Called when a working ticket is back (from a login or from ticket.txt)."""
         self.waiting_for_ticket = False
         self.stopped_reason = ""
+        self.stats_off_until = 0.0     # a new ticket gets one fresh try at the rank route
+        if self.stats_wake is not None:
+            self.stats_wake.set()
         print(sp.stamp() + "  " + message)
         await self.render_all()
         await self.resolve_alert()
+
+    def is_owner(self, user_id):
+        """Only the person whose Discord user ID is in ALERT_USER_ID may use /ticket."""
+        owner = os.environ.get("ALERT_USER_ID", "").strip()
+        return owner.isdigit() and int(owner) == int(user_id)
+
+    async def apply_new_ticket(self, user_id, raw):
+        """Saves a pasted ticket to ticket.txt and switches to it. Returns a reply for the user.
+        The reply never contains any part of the ticket, and nothing is printed or posted."""
+        if not self.is_owner(user_id):
+            return "Only the bot owner can do this."
+        auth, session_id, app_id, problem = normalize_ticket(raw)
+        if problem:
+            return problem
+        try:
+            os.makedirs(DATA_DIR, exist_ok=True)
+            temp = TICKET_FILE + ".new"
+            with open(temp, "w", encoding="utf-8") as f:
+                f.write(auth)
+            os.replace(temp, TICKET_FILE)
+        except OSError:
+            return ("I could not save ticket.txt (check DATA_DIR). The ticket is NOT in use. "
+                    "Nothing was changed.")
+        self.ubi = (auth, session_id, app_id)
+        self.ticket_mtime = self.ticket_file_mtime()
+        self.login_ok_at = 0.0
+        if self.waiting_for_ticket:
+            await self.resume("New ticket pasted with /ticket. Resuming.")
+        else:
+            print(sp.stamp() + "  New ticket pasted with /ticket. Using it from the next round.")
+            self.wake.set()
+            self.stats_off_until = 0.0
+            self.stats_wake.set()
+        return "Saved. The bot is using the new ticket now."
+
+    # ---------- K/D and W/L ----------
+    async def refresh_stats(self):
+        """One pass: asks for the stats of every tracked player that is due, a few at a time."""
+        now = time.time()
+        due = [pid for pid in self.all_pids()
+               if now - self.stats_checked.get(pid, 0.0) >= STATS_REFRESH - 5]
+        for start in range(0, len(due), STATS_CHUNK):
+            chunk = due[start:start + STATS_CHUNK]
+            gap = MIN_GAP - (time.time() - self.stats_last_request)
+            if gap > 0:
+                await asyncio.sleep(gap)
+            if self.waiting_for_ticket or self.ubi is None:
+                return
+            self.stats_last_request = time.time()
+            auth, session_id, app_id = self.ubi
+            try:
+                payload = await asyncio.to_thread(fetch_season_stats, chunk, auth, session_id, app_id)
+            except StatsRefused as e:
+                self.stats_off_until = time.time() + STATS_BACKOFF
+                print(sp.stamp() + "  Ubisoft refused the rank/stats route (" + str(e)[:120]
+                      + "). Stats are off for " + str(STATS_BACKOFF // 60) + " minutes; presence "
+                      "tracking is not affected.")
+                return
+            except sp.RetryLater as e:
+                self.stats_off_until = time.time() + (e.wait or 120)
+                print(sp.stamp() + "  Ubisoft is busy; trying the stats again later.")
+                return
+            found = season_stats_for(payload, chunk)
+            for pid in chunk:
+                self.stats_checked[pid] = time.time()
+                if pid in found:
+                    self.stats[pid] = found[pid]
+                else:
+                    self.stats.pop(pid, None)   # nothing came back (stats hidden, or unknown shape)
+            if chunk and not found:
+                print(sp.stamp() + "  The rank route answered but no stats could be read for "
+                      + str(len(chunk)) + " player(s). Stats may be hidden, or the reply has a "
+                      "shape the bot does not know.")
+        await self.render_all()
+
+    async def stats_loop(self):
+        """Background task: refreshes K/D and W/L every STATS_REFRESH seconds, and soon after a
+        new player is tracked or a new ticket arrives. A failure here never stops presence."""
+        await self.wait_until_ready()
+        await asyncio.sleep(15)       # let the first presence round go first
+        while True:
+            try:
+                if (not self.waiting_for_ticket and self.ubi is not None
+                        and time.time() >= self.stats_off_until):
+                    await self.refresh_stats()
+            except Exception as e:     # never let stats take the bot down
+                print(sp.stamp() + "  Stats update failed (" + type(e).__name__ + "). Will retry.")
+            try:
+                await asyncio.wait_for(self.stats_wake.wait(), timeout=STATS_REFRESH)
+            except asyncio.TimeoutError:
+                pass
+            self.stats_wake.clear()
 
     async def poll_loop(self):
         await self.wait_until_ready()
@@ -1041,7 +1312,8 @@ async def track(interaction: discord.Interaction, player: str, name: Optional[st
     if client.stopped_reason:
         await interaction.response.send_message(
             "Tracking is paused: " + client.stopped_reason
-            + " Paste a fresh ticket into ticket.txt and save it; this will start working on its own.",
+            + " The owner can paste a fresh ticket with /ticket (or into ticket.txt); this will "
+            "start working on its own.",
             ephemeral=True)
         return
     if interaction.channel is None:
@@ -1127,6 +1399,7 @@ async def track(interaction: discord.Interaction, player: str, name: Optional[st
         client.boards[channel_id] = new_board
         client.save()
         client.wake.set()
+        client.stats_wake.set()
         await interaction.followup.send(
             "Tracking " + display + " in this channel. The status will update about every "
             + str(client.poll) + " seconds.", ephemeral=True)
@@ -1136,6 +1409,7 @@ async def track(interaction: discord.Interaction, player: str, name: Optional[st
     client.save()
     await client.render_board(board)
     client.wake.set()
+    client.stats_wake.set()
     await interaction.followup.send(
         "Added " + display + " to the status message in <#" + str(channel_id) + ">.", ephemeral=True)
 
@@ -1276,6 +1550,38 @@ async def tracking(interaction: discord.Interaction):
     if client.stopped_reason:
         text += "\n\nTracking is stopped: " + client.stopped_reason
     await interaction.response.send_message(text[:1900], ephemeral=True)
+
+
+class TicketModal(discord.ui.Modal, title="Paste a fresh Ubisoft ticket"):
+    """A private pop-up box. What is typed here is never posted in the channel or printed."""
+
+    ticket = discord.ui.TextInput(label="Ticket (starts with Ubi_v1 t=)",
+                                  style=discord.TextStyle.paragraph,
+                                  placeholder="Ubi_v1 t=...", min_length=20, max_length=4000,
+                                  required=True)
+
+    async def on_submit(self, interaction: discord.Interaction):
+        reply = await client.apply_new_ticket(interaction.user.id, str(self.ticket.value))
+        await interaction.response.send_message(reply, ephemeral=True)
+
+    async def on_error(self, interaction: discord.Interaction, error: Exception):
+        # Never show or log the error text: it could contain what was typed.
+        print(sp.stamp() + "  /ticket failed (" + type(error).__name__ + ").")
+        if not interaction.response.is_done():
+            await interaction.response.send_message("Something went wrong. Nothing was changed.",
+                                                    ephemeral=True)
+
+
+@client.tree.command(name="ticket", description="Owner only: paste a fresh Ubisoft ticket")
+@app_commands.default_permissions(manage_guild=True)
+@app_commands.guild_only()
+async def ticket_command(interaction: discord.Interaction):
+    if not client.is_owner(interaction.user.id):
+        await interaction.response.send_message(
+            "Only the bot owner can use this. (The owner is the Discord user ID in the "
+            "ALERT_USER_ID setting; if it is not set, /ticket is switched off.)", ephemeral=True)
+        return
+    await interaction.response.send_modal(TicketModal())
 
 
 def main():
