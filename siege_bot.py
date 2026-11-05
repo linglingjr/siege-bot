@@ -883,8 +883,19 @@ class SiegeBot(discord.Client):
             return False
         self.ubi = (auth, session_id, app_id)
         self.login_ok_at = time.time()
+        self.login_error = ""
         print(sp.stamp() + "  Logged in automatically (got a fresh ticket).")
         return True
+
+    def refusal_reason(self):
+        """The 'Tracking stopped' text after Ubisoft refuses a ticket. When automatic login is set
+        up, it also says what went wrong with the login, so you do not need the server logs."""
+        text = "Ubisoft refused the ticket (401/403). It may have expired."
+        if self.has_credentials() and self.login_error:
+            text += " Automatic login problem: " + self.login_error
+        elif self.has_credentials() and self.login_disabled:
+            text += " Automatic login is switched off."
+        return text
 
     # ---------- the Ubisoft polling ----------
     async def stop_all(self, reason):
@@ -962,7 +973,7 @@ class SiegeBot(discord.Client):
                 if await self.auto_login():
                     wait_next = 1      # try again right away with the new ticket
                     continue
-                await self.stop_all("Ubisoft refused the ticket (401/403). It may have expired.")
+                await self.stop_all(self.refusal_reason())
                 continue
             except SystemExit:
                 await self.stop_all("Ubisoft's filter blocked the request.")
