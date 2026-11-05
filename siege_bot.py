@@ -1,8 +1,10 @@
 """Siege presence Discord bot (slash commands), with one status board PER CHANNEL.
 
-Each channel that you /track someone in gets its own ONE message: a dark picture table with each
-player's profile picture, name, state and activity. Under the picture there is one button per
-tracked player ("\U0001F514 Name"). Anyone can press it to be pinged when that player starts
+Each channel that you /track someone in gets its own status message: a dark picture table with each
+player's profile picture, name, state and activity. A message holds up to 5 players; when you
+/track a 6th person, the bot posts a SECOND message (with its own picture) under the first, and
+so on (up to 25 players per channel). Under each picture there is one button per player on it
+("\U0001F514 Name"). Anyone can press it to be pinged when that player starts
 queuing (press again to turn it off). The ping is posted in that board's channel and deletes
 itself after 30 seconds.
 
@@ -85,7 +87,9 @@ from PIL import Image, ImageDraw, ImageFont
 
 import siege_presence as sp
 
-MAX_BUTTONS = 25  # Discord allows at most 25 buttons under one message
+PAGE_SIZE = 5     # players per picture / message (more players go onto a second message)
+MAX_PAGES = 5     # messages per channel
+MAX_PLAYERS = PAGE_SIZE * MAX_PAGES   # 25 per channel (Discord allows 25 buttons per message)
 # UNTESTED guess: Ubisoft's public profile picture address. If it is wrong, Discord simply shows no picture.
 AVATAR_URL = "https://ubisoft-avatars.akamaized.net/{pid}/default_146_146.png"
 NOTIFY_DELETE_AFTER = 30   # seconds before a queue ping deletes itself
@@ -542,11 +546,16 @@ class Board:
     (SiegeBot.presence), so a player on two boards is only asked about once.
     """
 
-    def __init__(self, channel_id, message_id):
+    def __init__(self, channel_id, message_ids=None):
         self.channel_id = int(channel_id)
-        self.message_id = int(message_id)
+        self.message_ids = [int(m) for m in (message_ids or []) if m]   # one message per page
         self.players = {}
-        self.render_sig = None
+        self.render_sigs = {}      # page number -> what that page's message last showed
+
+    def pages(self):
+        """The players split into pages of PAGE_SIZE: a list of lists of (profile id, entry)."""
+        items = list(self.players.items())
+        return [items[i:i + PAGE_SIZE] for i in range(0, len(items), PAGE_SIZE)] or [[]]
 
 
 class NotifyButton(discord.ui.Button):
@@ -645,12 +654,16 @@ class SiegeBot(discord.Client):
     def add_board(self, ref, players):
         """Registers a board from a saved {"channel_id", "message_id"}; returns it or None."""
         try:
-            board = Board(ref["channel_id"], ref["message_id"])
-        except (KeyError, ValueError, TypeError):
+            ids = ref.get("message_ids")
+            if not isinstance(ids, list):
+                ids = [ref["message_id"]]       # older save files had a single message
+            board = Board(ref["channel_id"], ids)
+        except (KeyError, ValueError, TypeError, AttributeError):
             return None
         if board.channel_id in self.boards:
             # Two saved boards for one channel (can only happen with old data): keep the first.
-            self.legacy.append({"channel_id": board.channel_id, "message_id": board.message_id})
+            for mid in board.message_ids:
+                self.legacy.append({"channel_id": board.channel_id, "message_id": mid})
             return None
         self.read_players(players, board)
         self.boards[board.channel_id] = board
@@ -698,7 +711,7 @@ class SiegeBot(discord.Client):
 
     def save(self):
         data = {"alert": self.alert,
-                "boards": [{"channel_id": b.channel_id, "message_id": b.message_id,
+                "boards": [{"channel_id": b.channel_id, "message_ids": b.message_ids,
                             "players": [{"profile_id": pid, "name": p["name"],
                                          "notify": sorted(p["notify"])}
                                         for pid, p in b.players.items()]}
@@ -745,10 +758,11 @@ class SiegeBot(discord.Client):
         await self.sync_commands(guild)
 
     # ---------- the boards ----------
-    async def message_parts(self, board, stopped=""):
-        """Returns (text, picture bytes or None) for one board's message."""
+    async def message_parts(self, board, page=0, stopped=""):
+        """Returns (text, picture bytes or None) for one page (one message) of a board."""
+        pages = board.pages()
         rows = []
-        for pid, p in board.players.items():
+        for pid, p in pages[page]:
             st = self.status_for(pid)
             kind = classify(st["status"])
             big, small = activity_lines(st["status"], kind)
@@ -759,20 +773,24 @@ class SiegeBot(discord.Client):
             lines.append("\u26D4 **Tracking stopped.** " + stopped)
         if not rows:
             lines.append("Nobody is being tracked. Use /track to add someone.")
-        else:
+        elif page == 0:
             lines.append("-# Updates about every " + str(self.poll) + "s  \u00B7  Unknown does not mean "
-                         "offline. Privacy settings can hide status.")
+                         "offline. Privacy settings can hide status."
+                         + ("  \u00B7  Page 1/" + str(len(pages)) if len(pages) > 1 else ""))
+        else:
+            lines.append("-# Page " + str(page + 1) + "/" + str(len(pages)))
         png = None
         if rows:
             png = await asyncio.to_thread(build_board_image, rows, self.avatars)
         return "\n".join(lines)[:1900], png
 
-    def make_view(self, board):
-        """The row of bell buttons (None when nobody is tracked on this board)."""
-        if not board.players:
+    def make_view(self, board, page=0):
+        """The bell buttons for one page (None when that page has nobody on it)."""
+        players = board.pages()[page]
+        if not players:
             return None
         view = discord.ui.View(timeout=None)
-        for pid, p in list(board.players.items())[:MAX_BUTTONS]:
+        for pid, p in players:
             view.add_item(NotifyButton(board, pid, p["name"], len(p["notify"])))
         return view
 
@@ -814,43 +832,72 @@ class SiegeBot(discord.Client):
             print(sp.stamp() + "  Could not post the queue ping.")
 
     async def render_board(self, board, stopped="", force=False):
-        """Edits one board's message, only when something on it changed. If the message was
-        deleted, posts a fresh one in the same channel."""
-        sig = (stopped, tuple((pid, p["name"], self.status_for(pid)["status"],
-                               int(self.status_for(pid)["since"]), len(p["notify"]))
-                              for pid, p in board.players.items()))
-        if sig == board.render_sig and not force:
-            return
-        text, png = await self.message_parts(board, stopped)
-
-        def files():
-            return [discord.File(io.BytesIO(png), filename="status.png")] if png else []
-
-        cid, mid = board.channel_id, board.message_id
+        """Brings every message of one board up to date, editing only the ones that changed.
+        Posts a new message when there are more pages than messages, deletes spare messages
+        when there are fewer, and re-posts a message somebody deleted."""
+        pages = board.pages()
+        cid = board.channel_id
         try:
             channel = self.get_channel(cid) or await self.fetch_channel(cid)
-            await channel.get_partial_message(mid).edit(content=text, attachments=files(),
-                                                        embeds=[], view=self.make_view(board))
-            board.render_sig = sig
         except discord.NotFound:
-            try:
-                channel = self.get_channel(cid) or await self.fetch_channel(cid)
-                message = await channel.send(content=text, files=files(), view=self.make_view(board))
-                board.message_id = message.id
-                board.render_sig = sig
+            print(sp.stamp() + "  A status channel is gone. Removing that board; "
+                  "use /track in a channel to post a new one.")
+            if self.boards.get(cid) is board:
+                del self.boards[cid]
+                self.prune_status()
                 self.save()
-                print(sp.stamp() + "  A status message was deleted, so a new one was posted.")
-            except discord.HTTPException:
-                print(sp.stamp() + "  A status message or its channel is gone. Removing that board; "
-                      "use /track in the channel to post a new one.")
-                if self.boards.get(cid) is board:
-                    del self.boards[cid]
-                    self.prune_status()
-                    self.save()
-        except discord.Forbidden:
-            print(sp.stamp() + "  No permission to edit a status message.")
+            return
         except discord.HTTPException as e:
-            print(sp.stamp() + "  Could not update a status message (HTTP " + str(e.status) + ").")
+            print(sp.stamp() + "  Could not reach a status channel (HTTP " + str(e.status) + ").")
+            return
+
+        # Fewer pages than messages (someone was untracked): delete the spare messages.
+        while len(board.message_ids) > len(pages):
+            mid = board.message_ids.pop()
+            board.render_sigs.pop(len(board.message_ids), None)
+            try:
+                await channel.get_partial_message(mid).delete()
+            except discord.HTTPException:
+                pass  # already gone, or no permission: not a problem
+            self.save()
+
+        for index, page in enumerate(pages):
+            sig = (stopped, len(pages), tuple((pid, p["name"], self.status_for(pid)["status"],
+                                               int(self.status_for(pid)["since"]), len(p["notify"]))
+                                              for pid, p in page))
+            have = index < len(board.message_ids)
+            if have and board.render_sigs.get(index) == sig and not force:
+                continue
+            text, png = await self.message_parts(board, index, stopped)
+
+            def files():
+                return [discord.File(io.BytesIO(png), filename="status.png")] if png else []
+
+            view = self.make_view(board, index)
+            try:
+                if have:
+                    try:
+                        await channel.get_partial_message(board.message_ids[index]).edit(
+                            content=text, attachments=files(), embeds=[], view=view)
+                    except discord.NotFound:
+                        message = await channel.send(content=text, files=files(), view=view)
+                        board.message_ids[index] = message.id
+                        self.save()
+                        print(sp.stamp() + "  A status message was deleted, so a new one was posted.")
+                else:
+                    message = await channel.send(content=text, files=files(), view=view)
+                    board.message_ids.append(message.id)
+                    self.save()
+                    print(sp.stamp() + "  Posted an extra status message (page " + str(index + 1) + ").")
+                board.render_sigs[index] = sig
+            except discord.Forbidden:
+                print(sp.stamp() + "  No permission to post or edit a status message.")
+                if not have:
+                    break
+            except discord.HTTPException as e:
+                print(sp.stamp() + "  Could not update a status message (HTTP " + str(e.status) + ").")
+                if not have:
+                    break
 
     async def render_all(self, stopped=None, force=False):
         """Refreshes every board (each one only if it changed)."""
@@ -1259,10 +1306,10 @@ async def track(interaction: discord.Interaction, player: str, name: Optional[st
         await interaction.followup.send("That player is already tracked in this channel.",
                                         ephemeral=True)
         return
-    if board and len(board.players) >= MAX_BUTTONS:
+    if board and len(board.players) >= MAX_PLAYERS:
         await interaction.followup.send(
-            "This channel's status message is full (" + str(MAX_BUTTONS) + " players, the most "
-            "Discord allows buttons for). Use another channel for more.", ephemeral=True)
+            "This channel's status board is full (" + str(MAX_PLAYERS) + " players, " + str(MAX_PAGES)
+            + " messages of " + str(PAGE_SIZE) + "). Use another channel for more.", ephemeral=True)
         return
 
     display = (name or "").strip()[:40] or looked_up_name[:40]
@@ -1286,12 +1333,12 @@ async def track(interaction: discord.Interaction, player: str, name: Optional[st
 
     if board is None:
         # First player in this channel: post this channel's own status message.
-        new_board = Board(channel_id, 0)
+        new_board = Board(channel_id)
         new_board.players[pid] = entry
         try:
-            msg_text, png = await client.message_parts(new_board)
+            msg_text, png = await client.message_parts(new_board, 0)
             message = await interaction.channel.send(
-                content=msg_text, view=client.make_view(new_board),
+                content=msg_text, view=client.make_view(new_board, 0),
                 files=[discord.File(io.BytesIO(png), filename="status.png")] if png else [])
         except discord.HTTPException:
             client.prune_status()
@@ -1299,7 +1346,7 @@ async def track(interaction: discord.Interaction, player: str, name: Optional[st
                 "I could not post here. Check that the bot has View Channel, Send Messages and "
                 "Attach Files in this channel.", ephemeral=True)
             return
-        new_board.message_id = message.id
+        new_board.message_ids = [message.id]
         client.boards[channel_id] = new_board
         client.save()
         client.wake.set()
@@ -1354,9 +1401,13 @@ async def untrack(interaction: discord.Interaction, player: str):
         del client.boards[board.channel_id]
         try:
             channel = client.get_channel(board.channel_id) or await client.fetch_channel(board.channel_id)
-            await channel.get_partial_message(board.message_id).delete()
+            for mid in board.message_ids:
+                try:
+                    await channel.get_partial_message(mid).delete()
+                except discord.HTTPException:
+                    pass  # already gone, or no permission: not a problem
         except discord.HTTPException:
-            pass  # already gone, or no permission: not a problem
+            pass  # channel gone: not a problem
         client.prune_status()
         client.save()
     else:
@@ -1448,7 +1499,7 @@ async def tracking(interaction: discord.Interaction):
                                                 ephemeral=True)
         return
     text = "\n".join(p["name"] for p in board.players.values())
-    text += "\n\nShown in one message in <#" + str(board.channel_id) + ">."
+    text += "\n\nShown in <#" + str(board.channel_id) + ">."
     if client.stopped_reason:
         text += "\n\nTracking is stopped: " + client.stopped_reason
     await interaction.response.send_message(text[:1900], ephemeral=True)
