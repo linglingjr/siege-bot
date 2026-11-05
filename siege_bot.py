@@ -320,15 +320,16 @@ HEAD_H = 60
 ROW_H = 134
 AVATAR_SIZE = 84
 ACT_X = 410
-BG = (8, 8, 10)
-ROW_BG = (20, 20, 24)
-HEAD_COLOUR = (230, 40, 55)
-WHITE = (245, 245, 247)
-SOFT = (205, 205, 210)
-GREY = (135, 135, 142)
-ACCENT = (200, 25, 40)
-STATE_COLOUR = {"match": (235, 40, 55), "queue": (255, 150, 40), "lobby": (240, 240, 244),
-                "unknown": (135, 135, 142), "wait": (135, 135, 142)}
+BG = (13, 16, 28)             # deep navy
+ROW_BG = (24, 29, 47)         # slightly lighter card
+HEAD_COLOUR = (150, 160, 255)  # soft indigo
+WHITE = (241, 244, 255)
+SOFT = (176, 187, 214)
+GREY = (113, 124, 150)
+ACCENT = (99, 102, 241)       # indigo line under the header
+TILE_BG = (38, 46, 82)        # letter tile when there is no profile picture
+STATE_COLOUR = {"match": (255, 94, 110), "queue": (255, 181, 71), "lobby": (84, 214, 232),
+                "unknown": (113, 124, 150), "wait": (113, 124, 150)}
 STATE_LABEL = {"match": "in match", "queue": "queuing", "lobby": "in lobby",
                "unknown": "unknown", "wait": "waiting"}
 FONT_FILES = {
@@ -399,7 +400,7 @@ def paste_avatar(img, x, y, size, row, avatar_cache, radius):
         except Exception:
             tile = None
     if tile is None:
-        tile = Image.new("RGB", (size, size), (45, 18, 22))
+        tile = Image.new("RGB", (size, size), TILE_BG)
         ImageDraw.Draw(tile).text((size // 2, size // 2), row["name"][:1].upper(),
                                   fill=WHITE, font=get_font(int(size * 0.48), True), anchor="mm")
     mask = Image.new("L", (size, size), 0)
@@ -420,18 +421,18 @@ def build_big_image(rows, avatar_cache):
     img = Image.new("RGB", (IMG_W, height), BG)
     d = ImageDraw.Draw(img)
     head_font = get_font(26)
-    d.text((30, 16), "Player", fill=HEAD_COLOUR, font=head_font)
+    d.text((38, 16), "Player", fill=HEAD_COLOUR, font=head_font)
     d.text((ACT_X, 16), "Activity", fill=HEAD_COLOUR, font=head_font)
-    d.rectangle([0, HEAD_H - 4, IMG_W, HEAD_H - 2], fill=ACCENT)
+    d.rounded_rectangle([10, HEAD_H - 4, IMG_W - 10, HEAD_H - 2], radius=1, fill=ACCENT)
 
     for i, row in enumerate(rows):
         top = HEAD_H + i * ROW_H
         bottom = top + ROW_H - 4
         colour = STATE_COLOUR[row["kind"]]
-        d.rectangle([0, top, IMG_W, bottom], fill=ROW_BG)
-        d.rectangle([0, top, 5, bottom], fill=colour)
+        d.rounded_rectangle([10, top + 2, IMG_W - 10, bottom], radius=16, fill=ROW_BG)
+        d.rounded_rectangle([20, top + 16, 25, bottom - 14], radius=3, fill=colour)
 
-        ax, ay = 24, top + (ROW_H - 4 - AVATAR_SIZE) // 2
+        ax, ay = 38, top + (ROW_H - 4 - AVATAR_SIZE) // 2
         paste_avatar(img, ax, ay, AVATAR_SIZE, row, avatar_cache, 8)
 
         tx = ax + AVATAR_SIZE + 18
@@ -480,13 +481,13 @@ def build_compact_image(rows, avatar_cache):
     d = ImageDraw.Draw(img)
     head_font = get_font(22)
     av = 56
-    name_x_off = 14 + av + 12
+    name_x_off = 22 + av + 12
     act_off = 262
     for c in range(cols):
         x0 = c * CARD_W
         d.text((x0 + name_x_off, 11), "Player", fill=HEAD_COLOUR, font=head_font)
         d.text((x0 + act_off + 14, 11), "Activity", fill=HEAD_COLOUR, font=head_font)
-    d.rectangle([0, CARD_HEAD_H - 4, width, CARD_HEAD_H - 2], fill=ACCENT)
+    d.rounded_rectangle([8, CARD_HEAD_H - 4, width - 8, CARD_HEAD_H - 2], radius=1, fill=ACCENT)
 
     for i, row in enumerate(rows):
         c, r = divmod(i, per_col)
@@ -494,9 +495,9 @@ def build_compact_image(rows, avatar_cache):
         top = CARD_HEAD_H + r * CARD_H
         bottom = top + CARD_H - 4
         colour = STATE_COLOUR[row["kind"]]
-        d.rectangle([x0, top, x0 + CARD_W - 6, bottom], fill=ROW_BG)
-        d.rectangle([x0, top, x0 + 4, bottom], fill=colour)
-        paste_avatar(img, x0 + 14, top + (CARD_H - 4 - av) // 2, av, row, avatar_cache, 6)
+        d.rounded_rectangle([x0 + 5, top + 1, x0 + CARD_W - 11, bottom], radius=12, fill=ROW_BG)
+        d.rounded_rectangle([x0 + 12, top + 11, x0 + 15, bottom - 10], radius=2, fill=colour)
+        paste_avatar(img, x0 + 22, top + (CARD_H - 4 - av) // 2, av, row, avatar_cache, 8)
 
         nx = x0 + name_x_off
         d.text((nx, top + 8 + shift), row["name"], fill=WHITE,
