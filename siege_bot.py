@@ -26,7 +26,19 @@ every board shows "Tracking stopped" and the bot waits; paste a fresh ticket int
 within about 10 seconds, with no restart. The ticket is never sent anywhere but Ubisoft, never
 printed, and never saved in tracked.json.
 
+AUTOMATIC LOGIN (optional): if UBI_EMAIL and UBI_PASSWORD are set, the bot logs in by itself when
+it starts (if there is no working ticket) and again every time Ubisoft refuses the ticket, so
+nobody has to paste tickets. It never logs in more often than every 10 minutes, and it switches
+itself off after 3 failed logins in a row (so a wrong password cannot hammer the account). It
+cannot enter a 2-step verification code, so turn 2-step verification off for that account. The
+ticket from a login is kept in memory only, never written to disk. ticket.txt / UBI_AUTHORIZATION
+still work as a manual fallback.
+
 Settings come from environment variables set in run_bot.bat:
+    UBI_EMAIL           optional: the Ubisoft account email, for automatic login
+    UBI_PASSWORD        optional: its password (treat it like the bot token; never share it)
+    UBI_APP_ID          optional: app ID sent when logging in (default: the one inside your
+                        ticket, else the Siege PC app ID)
     UBI_AUTHORIZATION   copied into ticket.txt the first time, and again whenever you CHANGE it
                         (on Railway: change the variable and redeploy, no file editing needed)
     ALERT_USER_ID       optional: your Discord user ID (a number). When the ticket expires the
@@ -42,6 +54,7 @@ or token inside it). An old tracked.json from the one-channel version is convert
 The script never prints the ticket or the bot token.
 """
 import asyncio
+import base64
 import hashlib
 import io
 import json
@@ -76,6 +89,64 @@ SEED_FILE = os.path.join(DATA_DIR, "ticket_seed.txt")  # fingerprint (not the ti
 TICKET_CHECK_GAP = 10  # seconds between checks of ticket.txt while waiting for a fresh one
 
 NAME_LOOKUP_URL = "https://public-ubiservices.ubi.com/v3/profiles"
+
+RELOGIN_GAP = 600         # seconds; the bot never starts a login more often than this
+NETWORK_RETRY_GAP = 60    # after a login that failed only for network/Ubisoft-busy reasons
+MAX_LOGIN_FAILURES = 3    # failed logins in a row, then automatic login is switched off
+EARLY_REFUSAL = 300       # a ticket from a login that is refused within this many seconds counts as a failed login
+
+
+class LoginProblem(Exception):
+    """A failed email/password login. refused=True means Ubisoft answered but would not give a
+    ticket (wrong password, captcha, 2-step verification...); refused=False means a temporary
+    problem such as no connection or a Ubisoft error. The message never contains the password."""
+
+    def __init__(self, message, refused=True):
+        super().__init__(message)
+        self.message = message
+        self.refused = refused
+
+
+def ubi_login(email, password, app_id):
+    """Logs in with email + password and returns (authorization header value, session id).
+
+    Same request as sp.login, but it never waits for typed input (a server has nobody to type a
+    2-step code), so a 2-step prompt becomes a LoginProblem instead. UNTESTED against the real
+    Ubisoft service. Runs in a worker thread."""
+    token = base64.b64encode((email + ":" + password).encode("utf-8")).decode("ascii")
+    headers = {
+        "Authorization": "Basic " + token,
+        "Ubi-AppId": app_id,
+        "Ubi-RequestedPlatformType": "uplay",
+        "Ubi-LocaleCode": "en-US",
+        "User-Agent": "Mozilla/5.0",
+        "Content-Type": "application/json",
+    }
+    try:
+        r = requests.post(sp.SESSIONS_URL, json={}, headers=sp.clean(headers), timeout=20)
+    except requests.RequestException:
+        raise LoginProblem("Could not reach Ubisoft to log in.", refused=False)
+    if r.status_code == 429 or r.status_code >= 500:
+        raise LoginProblem("Ubisoft is busy (HTTP " + str(r.status_code) + ").", refused=False)
+    if r.status_code != 200:
+        raise LoginProblem("Ubisoft did not accept the login (HTTP " + str(r.status_code) + ")."
+                           + sp.reply_hint(r) + " Check UBI_EMAIL, UBI_PASSWORD and UBI_APP_ID.")
+    try:
+        data = r.json()
+    except ValueError:
+        raise LoginProblem("Ubisoft sent a login reply the bot could not read.", refused=False)
+    if not isinstance(data, dict):
+        raise LoginProblem("Ubisoft sent a login reply the bot could not read.", refused=False)
+    ticket = data.get("ticket")
+    if not ticket:
+        if data.get("twoFactorAuthenticationTicket"):
+            raise LoginProblem("Ubisoft wants a 2-step verification code, which the bot cannot "
+                               "enter. Turn 2-step verification off for this account.")
+        raise LoginProblem("Ubisoft did not return a ticket.")
+    session_id = data.get("sessionId")
+    if not session_id:
+        raise LoginProblem("Ubisoft did not return a session ID.")
+    return "Ubi_v1 t=" + str(ticket), str(session_id)
 
 
 def lookup_profile_by_name(name, auth, session_id, app_id):
@@ -400,6 +471,14 @@ class SiegeBot(discord.Client):
         self.ticket_mtime = 0.0
         self.last_request = 0.0
         self.synced = False
+        # automatic login (only used when UBI_EMAIL and UBI_PASSWORD are set)
+        self.email = ""
+        self.password = ""
+        self.last_login = 0.0      # when the last login attempt started
+        self.login_ok_at = 0.0     # when the current ticket came from a login (0 = it did not)
+        self.login_failures = 0    # failed logins in a row
+        self.login_disabled = False
+        self.login_error = ""
 
     # ---------- shared player info ----------
     def ensure_status(self, pid):
@@ -732,9 +811,13 @@ class SiegeBot(discord.Client):
         ping = "<@" + user_id + "> " if user_id.isdigit() else ""
         mentions = (discord.AllowedMentions(users=[discord.Object(id=int(user_id))])
                     if user_id.isdigit() else discord.AllowedMentions.none())
-        text = (ping + "\u26A0\uFE0F **Siege tracker needs a fresh ticket.** " + reason
-                + " Tracking is paused until you put in a new one (on Railway: change "
-                "UBI_AUTHORIZATION and redeploy).")
+        if self.can_auto_login():
+            tail = (" Tracking is paused; the bot will try the automatic login again by itself. "
+                    "If it keeps failing, check UBI_EMAIL / UBI_PASSWORD.")
+        else:
+            tail = (" Tracking is paused until you put in a new one (on Railway: change "
+                    "UBI_AUTHORIZATION and redeploy).")
+        text = ping + "\u26A0\uFE0F **Siege tracker needs a fresh ticket.** " + reason + tail
         try:
             channel = self.get_channel(first.channel_id) or await self.fetch_channel(first.channel_id)
             message = await channel.send(text[:1900], allowed_mentions=mentions)
@@ -757,18 +840,81 @@ class SiegeBot(discord.Client):
         except discord.HTTPException:
             pass  # message already gone: not a problem
 
+    # ---------- automatic login ----------
+    def has_credentials(self):
+        return bool(self.email and self.password)
+
+    def can_auto_login(self):
+        return self.has_credentials() and not self.login_disabled
+
+    def login_app_id(self):
+        """UBI_APP_ID, else the app ID inside the current ticket, else the Siege PC app ID."""
+        return (os.environ.get("UBI_APP_ID", "").strip()
+                or (self.ubi[2] if self.ubi else "") or sp.SIEGE_PC_APP_ID)
+
+    def register_login_failure(self, why):
+        self.login_failures += 1
+        self.login_error = why
+        if self.login_failures >= MAX_LOGIN_FAILURES:
+            self.login_disabled = True
+            print(sp.stamp() + "  Automatic login switched off after " + str(self.login_failures)
+                  + " failed attempts in a row. Check UBI_EMAIL, UBI_PASSWORD and UBI_APP_ID, "
+                  "then restart the bot (or paste a ticket into ticket.txt).")
+
+    async def auto_login(self):
+        """Logs in with email + password. Returns True if self.ubi now holds a fresh ticket.
+        Never starts a login less than RELOGIN_GAP seconds after the previous one."""
+        if not self.can_auto_login():
+            return False
+        if time.time() - self.last_login < RELOGIN_GAP:
+            return False
+        self.last_login = time.time()
+        app_id = self.login_app_id()
+        try:
+            auth, session_id = await asyncio.to_thread(ubi_login, self.email, self.password, app_id)
+        except LoginProblem as e:
+            print(sp.stamp() + "  Automatic login failed: " + e.message)
+            self.login_error = e.message
+            if e.refused:
+                self.register_login_failure(e.message)
+            else:
+                # Only a network/Ubisoft-busy problem: try again sooner, and do not count it.
+                self.last_login = time.time() - RELOGIN_GAP + NETWORK_RETRY_GAP
+            return False
+        self.ubi = (auth, session_id, app_id)
+        self.login_ok_at = time.time()
+        print(sp.stamp() + "  Logged in automatically (got a fresh ticket).")
+        return True
+
     # ---------- the Ubisoft polling ----------
     async def stop_all(self, reason):
         self.stopped_reason = reason
         self.waiting_for_ticket = True
-        print(sp.stamp() + "  " + reason + " Waiting for a fresh ticket in ticket.txt.")
-        await self.render_all(stopped=reason + " Paste a fresh ticket into ticket.txt and save it.")
+        if self.can_auto_login():
+            hint = "Trying the automatic login again soon, or paste a fresh ticket into ticket.txt."
+        else:
+            hint = "Paste a fresh ticket into ticket.txt and save it."
+        print(sp.stamp() + "  " + reason + " " + hint)
+        await self.render_all(stopped=reason + " " + hint)
         await self.send_alert(reason)
+
+    async def resume(self, message):
+        """Called when a working ticket is back (from a login or from ticket.txt)."""
+        self.waiting_for_ticket = False
+        self.stopped_reason = ""
+        print(sp.stamp() + "  " + message)
+        await self.render_all()
+        await self.resolve_alert()
 
     async def poll_loop(self):
         await self.wait_until_ready()
         wait_next = 1
         fail_wait = self.poll
+        if self.ubi is None and self.can_auto_login():
+            # No usable ticket in ticket.txt: get one by logging in.
+            if not await self.auto_login():
+                await self.stop_all("Automatic login failed: "
+                                    + (self.login_error or "unknown problem"))
         while True:
             try:
                 await asyncio.wait_for(self.wake.wait(), timeout=wait_next)
@@ -778,19 +924,19 @@ class SiegeBot(discord.Client):
 
             if self.waiting_for_ticket:
                 wait_next = TICKET_CHECK_GAP
-                mtime = self.ticket_file_mtime()
-                if mtime <= self.ticket_mtime:
-                    continue  # ticket.txt has not changed yet
-                self.ticket_mtime = mtime
-                fresh = self.read_ticket()
-                if not fresh:
-                    continue  # changed but still empty/placeholder/unreadable
-                self.ubi = fresh
-                self.waiting_for_ticket = False
-                self.stopped_reason = ""
-                print(sp.stamp() + "  New ticket found in ticket.txt. Resuming.")
-                await self.render_all()
-                await self.resolve_alert()
+                if await self.auto_login():
+                    await self.resume("Working ticket from the automatic login. Resuming.")
+                else:
+                    mtime = self.ticket_file_mtime()
+                    if mtime <= self.ticket_mtime:
+                        continue  # ticket.txt has not changed yet
+                    self.ticket_mtime = mtime
+                    fresh = self.read_ticket()
+                    if not fresh:
+                        continue  # changed but still empty/placeholder/unreadable
+                    self.ubi = fresh
+                    self.login_ok_at = 0.0
+                    await self.resume("New ticket found in ticket.txt. Resuming.")
 
             wait_next = self.poll
             ids = self.all_pids()      # every player on every board, each one once
@@ -809,6 +955,13 @@ class SiegeBot(discord.Client):
                 payload = await asyncio.to_thread(sp.fetch_query, ids, auth, session_id, app_id,
                                                   self.query_text)
             except sp.AuthError:
+                if self.login_ok_at and time.time() - self.login_ok_at < EARLY_REFUSAL:
+                    # A ticket we just got from a login was refused straight away.
+                    self.register_login_failure("Ubisoft refused a ticket from a fresh login "
+                                                "(check UBI_APP_ID).")
+                if await self.auto_login():
+                    wait_next = 1      # try again right away with the new ticket
+                    continue
                 await self.stop_all("Ubisoft refused the ticket (401/403). It may have expired.")
                 continue
             except SystemExit:
@@ -825,6 +978,7 @@ class SiegeBot(discord.Client):
                       + str(wait_next) + "s.")
                 continue
             fail_wait = self.poll
+            self.login_failures = 0    # this ticket works
 
             problem = sp.graphql_error(payload)
             if problem:
@@ -1118,12 +1272,23 @@ def main():
     if not token:
         sys.exit("Missing setting: DISCORD_BOT_TOKEN (check run_bot.bat)")
 
+    client.email = os.environ.get("UBI_EMAIL", "").strip()
+    client.password = os.environ.get("UBI_PASSWORD", "")
+    if bool(client.email) != bool(client.password):
+        print(sp.stamp() + "  Only one of UBI_EMAIL / UBI_PASSWORD is set. Automatic login is off.")
+        client.email = client.password = ""
+
     client.ensure_ticket_file(os.environ.get("UBI_AUTHORIZATION", "").strip())
     client.ticket_mtime = client.ticket_file_mtime()
     fresh = client.read_ticket()
     if fresh:
         client.ubi = fresh
         print(sp.stamp() + "  Using the ticket from ticket.txt.")
+        if client.has_credentials():
+            print(sp.stamp() + "  Automatic login is on: it takes over when this ticket expires.")
+    elif client.has_credentials():
+        print(sp.stamp() + "  No ticket in ticket.txt. Automatic login is on: the bot will log in "
+              "with UBI_EMAIL / UBI_PASSWORD once it is connected to Discord.")
     else:
         client.waiting_for_ticket = True
         client.stopped_reason = "No ticket yet."
