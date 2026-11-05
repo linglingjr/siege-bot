@@ -72,7 +72,7 @@ import os
 import sys
 import time
 import uuid
-from datetime import datetime
+from datetime import datetime, timezone
 from typing import Optional
 
 import discord
@@ -618,6 +618,7 @@ class SiegeBot(discord.Client):
         self.avatars = {}          # profile id -> (picture bytes or None, time fetched)
         self.stats = {}            # profile id -> season stats (see season_stats_for)
         self.stats_checked = {}    # profile id -> when its stats were last asked for
+        self.stats_note = ""       # why stats are not shown (empty when fine); shown in the footer
         self.stats_off_until = 0.0  # no rank requests before this time (after a refusal / 429)
         self.stats_last_request = 0.0
         self.stats_wake = None
@@ -821,6 +822,8 @@ class SiegeBot(discord.Client):
             if any(r["stats"] for r in rows):
                 lines.append("-# K/D and W/L (wins / (wins + losses)) are for the current ranked "
                              "season, refreshed about every " + str(STATS_REFRESH // 60) + " minutes.")
+            elif self.stats_note:
+                lines.append("-# Rank / K/D / W/L not shown: " + self.stats_note)
         png = None
         if rows:
             png = await asyncio.to_thread(build_board_image, rows, self.avatars)
@@ -875,7 +878,7 @@ class SiegeBot(discord.Client):
     async def render_board(self, board, stopped="", force=False):
         """Edits one board's message, only when something on it changed. If the message was
         deleted, posts a fresh one in the same channel."""
-        sig = (stopped, tuple((pid, p["name"], self.status_for(pid)["status"],
+        sig = (stopped, self.stats_note, tuple((pid, p["name"], self.status_for(pid)["status"],
                                int(self.status_for(pid)["since"]), len(p["notify"]),
                                stats_text(self.stats.get(pid)))
                               for pid, p in board.players.items()))
@@ -1136,6 +1139,7 @@ class SiegeBot(discord.Client):
         now = time.time()
         due = [pid for pid in self.all_pids()
                if now - self.stats_checked.get(pid, 0.0) >= STATS_REFRESH - 5]
+        any_found = False
         for start in range(0, len(due), STATS_CHUNK):
             chunk = due[start:start + STATS_CHUNK]
             gap = MIN_GAP - (time.time() - self.stats_last_request)
@@ -1149,15 +1153,21 @@ class SiegeBot(discord.Client):
                 payload = await asyncio.to_thread(fetch_season_stats, chunk, auth, session_id, app_id)
             except StatsRefused as e:
                 self.stats_off_until = time.time() + STATS_BACKOFF
+                self.stats_note = ("Ubisoft refused the rank route (" + str(e)[:100].strip()
+                                   + "). Trying again in " + str(STATS_BACKOFF // 60) + " min.")
                 print(sp.stamp() + "  Ubisoft refused the rank/stats route (" + str(e)[:120]
                       + "). Stats are off for " + str(STATS_BACKOFF // 60) + " minutes; presence "
                       "tracking is not affected.")
+                await self.render_all()
                 return
             except sp.RetryLater as e:
                 self.stats_off_until = time.time() + (e.wait or 120)
+                self.stats_note = "Ubisoft was busy; will try again shortly."
                 print(sp.stamp() + "  Ubisoft is busy; trying the stats again later.")
+                await self.render_all()
                 return
             found = season_stats_for(payload, chunk)
+            any_found = any_found or bool(found)
             for pid in chunk:
                 self.stats_checked[pid] = time.time()
                 if pid in found:
@@ -1168,6 +1178,10 @@ class SiegeBot(discord.Client):
                 print(sp.stamp() + "  The rank route answered but no stats could be read for "
                       + str(len(chunk)) + " player(s). Stats may be hidden, or the reply has a "
                       "shape the bot does not know.")
+        if due:
+            self.stats_note = "" if any_found else (
+                "the rank route answered, but no stats could be read (hidden, or an unknown "
+                "reply shape).")
         await self.render_all()
 
     async def stats_loop(self):
