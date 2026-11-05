@@ -13,8 +13,14 @@ presence request per round, for every player on every board combined (each playe
 K/D AND W/L: every STATS_REFRESH seconds (10 minutes) the bot also asks Ubisoft's documented
 ranked-skill route for the current ranked season (all tracked players in one or two requests)
 and shows rank, K/D and win rate (W/L) on each player's row. This is UNTESTED against the real
-service. If Ubisoft refuses that route, the rows simply show no stats, the bot waits an hour
-before asking again, and presence tracking carries on as normal (it never stops tracking).
+service. That route wants a ticket made for Ubisoft's main-auth app (the docs say a ticket made
+for another app gets a 401). If your ticket is for another app, the bot makes ONE documented
+"ticket exchange" request (POST /v3/profiles/sessions with your ticket and the main-auth app ID)
+and uses the result only for the rank route, in memory only. It repeats the exchange when that
+ticket runs out (at most once every 10 minutes, and it switches itself off after 3 refusals in a
+row). If Ubisoft's bot filter answers the exchange (a 403 with a non-JSON reply), the bot stops
+trying until it is restarted. Either way, if the rank route does not work the rows simply show
+no stats (the board footer says why) and presence tracking carries on as normal.
 K/D = kills / deaths and W/L = wins / (wins + losses), both for the current ranked season only.
 
 Type these in the channel you want to use:
@@ -152,6 +158,87 @@ def fetch_season_stats(pids, auth, session_id, app_id):
         return r.json()
     except ValueError:
         raise sp.RetryLater()
+
+
+MAIN_AUTH_APP_ID = "4391c956-8943-48eb-8859-07b0778f47b9"   # the app the rank route expects
+EXCHANGE_MIN_GAP = 600           # seconds; never exchange more often than this
+MAX_EXCHANGE_FAILURES = 3        # refused exchanges in a row, then exchanging is switched off
+EXCHANGED_DEFAULT_LIFE = 7200    # seconds, used when Ubisoft's reply has no readable expiry time
+EXCHANGE_REFRESH_MARGIN = 600    # get a new exchanged ticket this long before it runs out
+
+
+class ExchangeProblem(Exception):
+    """The ticket exchange did not give a ticket. blocked=True means Ubisoft's bot filter (not the
+    ticket) answered, so the bot must stop trying. The message never contains the ticket."""
+
+    def __init__(self, message, blocked=False):
+        super().__init__(message)
+        self.message = message
+        self.blocked = blocked
+
+
+def parse_expiry(text):
+    """ISO-8601 time from Ubisoft's reply -> unix seconds, or 0.0 if it cannot be read."""
+    try:
+        moment = datetime.fromisoformat(str(text).replace("Z", "+00:00"))
+        if moment.tzinfo is None:
+            moment = moment.replace(tzinfo=timezone.utc)
+        return moment.timestamp()
+    except (ValueError, TypeError):
+        return 0.0
+
+
+def exchange_ticket(auth, session_id, target_app_id):
+    """Swaps the current ticket for one made for another app (the documented "ticket exchange":
+    POST /v3/profiles/sessions with the existing ticket and a different Ubi-AppId).
+
+    UNTESTED against the real service; the docs do not show the exact reply. Returns
+    (auth header value, session id, expiry as unix seconds or 0.0). Raises ExchangeProblem, or
+    sp.RetryLater on 429/5xx/network trouble. Nothing here is ever printed. Runs in a worker thread."""
+    headers = {
+        "Authorization": auth,
+        "Ubi-AppId": target_app_id,
+        "Ubi-SessionId": session_id,
+        "Ubi-RequestedPlatformType": "uplay",
+        "Ubi-LocaleCode": "en-US",
+        "User-Agent": "Mozilla/5.0",
+        "Content-Type": "application/json",
+    }
+    try:
+        r = requests.post(sp.SESSIONS_URL, json={}, headers=sp.clean(headers), timeout=20)
+    except requests.RequestException:
+        raise sp.RetryLater()
+    kind = str(r.headers.get("Content-Type", "")).lower()
+    if r.status_code == 429:
+        try:
+            wait = int(r.headers.get("Retry-After", ""))
+        except ValueError:
+            wait = None
+        raise sp.RetryLater(wait)
+    if r.status_code >= 500:
+        raise sp.RetryLater()
+    if (r.status_code == 403 and "json" not in kind) or ("html" in kind and r.status_code in (401, 403)):
+        raise ExchangeProblem("Ubisoft's filter blocked the ticket exchange (HTTP "
+                              + str(r.status_code) + ", the reply was not Ubisoft's usual JSON).",
+                              blocked=True)
+    if r.status_code != 200:
+        raise ExchangeProblem("Ubisoft did not accept the ticket exchange (HTTP "
+                              + str(r.status_code) + ")." + sp.reply_hint(r))
+    try:
+        data = r.json()
+    except ValueError:
+        raise ExchangeProblem("Ubisoft sent an exchange reply the bot could not read.")
+    if not isinstance(data, dict):
+        raise ExchangeProblem("Ubisoft sent an exchange reply the bot could not read.")
+    ticket = data.get("ticket")
+    if not ticket:
+        if data.get("twoFactorAuthenticationTicket"):
+            raise ExchangeProblem("Ubisoft asked for 2-step verification, which the bot cannot enter.")
+        raise ExchangeProblem("Ubisoft did not return a ticket from the exchange.")
+    new_session = data.get("sessionId")
+    if not new_session:
+        raise ExchangeProblem("Ubisoft did not return a session ID from the exchange.")
+    return "Ubi_v1 t=" + str(ticket), str(new_session), parse_expiry(data.get("expiration"))
 
 
 def season_stats_for(payload, pids):
@@ -619,6 +706,11 @@ class SiegeBot(discord.Client):
         self.stats = {}            # profile id -> season stats (see season_stats_for)
         self.stats_checked = {}    # profile id -> when its stats were last asked for
         self.stats_note = ""       # why stats are not shown (empty when fine); shown in the footer
+        self.stats_cred = None     # ticket exchanged for the rank route (memory only, never saved)
+        self.last_exchange = 0.0   # when the last exchange attempt started
+        self.exchange_failures = 0   # refused exchanges in a row
+        self.exchange_disabled = False   # too many refusals: stop until a new ticket is pasted
+        self.exchange_blocked = False    # Ubisoft's filter answered: stop until the bot restarts
         self.stats_off_until = 0.0  # no rank requests before this time (after a refusal / 429)
         self.stats_last_request = 0.0
         self.stats_wake = None
@@ -1093,6 +1185,7 @@ class SiegeBot(discord.Client):
         self.waiting_for_ticket = False
         self.stopped_reason = ""
         self.stats_off_until = 0.0     # a new ticket gets one fresh try at the rank route
+        self.reset_stats_credentials()
         if self.stats_wake is not None:
             self.stats_wake.set()
         print(sp.stamp() + "  " + message)
@@ -1124,6 +1217,7 @@ class SiegeBot(discord.Client):
         self.ubi = (auth, session_id, app_id)
         self.ticket_mtime = self.ticket_file_mtime()
         self.login_ok_at = 0.0
+        self.reset_stats_credentials()
         if self.waiting_for_ticket:
             await self.resume("New ticket pasted with /ticket. Resuming.")
         else:
@@ -1134,6 +1228,71 @@ class SiegeBot(discord.Client):
         return "Saved. The bot is using the new ticket now."
 
     # ---------- K/D and W/L ----------
+    def reset_stats_credentials(self):
+        """A new main ticket arrived: forget the exchanged one and allow exchanging again.
+        (exchange_blocked is NOT reset: if Ubisoft's filter answered, a new ticket will not help.)"""
+        self.stats_cred = None
+        self.last_exchange = 0.0
+        self.exchange_failures = 0
+        self.exchange_disabled = False
+
+    async def stats_credentials(self):
+        """Returns (auth, session_id, app_id) to use for the rank route, or None when there is
+        nothing usable right now (a note is set and the next try is scheduled).
+
+        The rank route wants a ticket made for the main-auth app. If the current ticket already is
+        one, it is used as it is. Otherwise it is exchanged once and the result is reused until
+        shortly before it runs out. The exchanged ticket lives in memory only."""
+        auth, session_id, app_id = self.ubi
+        if app_id == MAIN_AUTH_APP_ID:
+            return self.ubi
+        now = time.time()
+        cred = self.stats_cred
+        if (cred and cred["from"] == auth and now < cred["expires"] - EXCHANGE_REFRESH_MARGIN):
+            return cred["auth"], cred["sid"], MAIN_AUTH_APP_ID
+        if self.exchange_blocked:
+            self.stats_off_until = now + 86400
+            return None
+        if self.exchange_disabled:
+            self.stats_off_until = now + STATS_BACKOFF
+            return None
+        if now - self.last_exchange < EXCHANGE_MIN_GAP:
+            self.stats_off_until = self.last_exchange + EXCHANGE_MIN_GAP
+            return None
+        self.last_exchange = now
+        try:
+            new_auth, new_sid, expires = await asyncio.to_thread(
+                exchange_ticket, auth, session_id, MAIN_AUTH_APP_ID)
+        except ExchangeProblem as e:
+            if e.blocked:
+                self.exchange_blocked = True
+                self.stats_off_until = now + 86400
+                self.stats_note = (e.message + " Ranks cannot be shown from this server. "
+                                   "(Presence tracking is not affected.)")
+                print(sp.stamp() + "  " + e.message + " The bot will not try the exchange again "
+                      "until it is restarted. Presence tracking is not affected.")
+            else:
+                self.exchange_failures += 1
+                if self.exchange_failures >= MAX_EXCHANGE_FAILURES:
+                    self.exchange_disabled = True
+                self.stats_off_until = now + STATS_BACKOFF
+                self.stats_note = e.message[:200]
+                print(sp.stamp() + "  " + e.message + " (attempt " + str(self.exchange_failures)
+                      + " of " + str(MAX_EXCHANGE_FAILURES) + ").")
+            return None
+        except sp.RetryLater as e:
+            self.stats_off_until = now + (e.wait or 120)
+            self.stats_note = "Ubisoft was busy; will try the ticket exchange again shortly."
+            print(sp.stamp() + "  Ubisoft is busy; trying the ticket exchange again later.")
+            return None
+        self.exchange_failures = 0
+        life = (expires - now) if expires > now else EXCHANGED_DEFAULT_LIFE
+        self.stats_cred = {"from": auth, "auth": new_auth, "sid": new_sid, "obtained": now,
+                           "expires": now + life}
+        print(sp.stamp() + "  Got a ticket for the rank route (good for about "
+              + str(int(life // 60)) + " minutes).")
+        return new_auth, new_sid, MAIN_AUTH_APP_ID
+
     async def refresh_stats(self):
         """One pass: asks for the stats of every tracked player that is due, a few at a time."""
         now = time.time()
@@ -1148,10 +1307,25 @@ class SiegeBot(discord.Client):
             if self.waiting_for_ticket or self.ubi is None:
                 return
             self.stats_last_request = time.time()
-            auth, session_id, app_id = self.ubi
+            creds = await self.stats_credentials()
+            if creds is None:
+                await self.render_all()
+                return
+            auth, session_id, app_id = creds
             try:
                 payload = await asyncio.to_thread(fetch_season_stats, chunk, auth, session_id, app_id)
             except StatsRefused as e:
+                cred = self.stats_cred
+                if (cred and str(e).startswith("HTTP 401") and cred["auth"] == auth
+                        and time.time() - cred["obtained"] >= 120):
+                    # The exchanged ticket worked for a while and has probably just run out:
+                    # drop it and get a fresh one on the next round.
+                    self.stats_cred = None
+                    self.stats_off_until = time.time() + EXCHANGE_MIN_GAP
+                    self.stats_note = "the ticket for the rank route ran out; getting a new one shortly."
+                    print(sp.stamp() + "  The ticket for the rank route ran out. Getting a new one soon.")
+                    await self.render_all()
+                    return
                 self.stats_off_until = time.time() + STATS_BACKOFF
                 self.stats_note = ("Ubisoft refused the rank route (" + str(e)[:100].strip()
                                    + "). Trying again in " + str(STATS_BACKOFF // 60) + " min.")
