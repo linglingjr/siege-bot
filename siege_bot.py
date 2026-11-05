@@ -453,10 +453,24 @@ def build_big_image(rows, avatar_cache):
     return out.getvalue()
 
 
+def best_columns(count):
+    """Picks how many columns make the text biggest on screen. Discord shows a picture at most
+    about 550 wide and 400 tall and shrinks it to fit, so wide pictures AND tall pictures both
+    end up with small text. This tries 1, 2 and 3 columns and keeps the one that is shrunk least."""
+    best_cols, best_scale = 1, 0.0
+    for cols in (1, 2, 3):
+        per_col = -(-count // cols)
+        width = CARD_W * cols
+        height = CARD_HEAD_H + per_col * CARD_H + 4
+        scale = min(1.0, 550.0 / width, 400.0 / height)
+        if scale > best_scale + 0.01:        # a tie keeps the smaller number of columns
+            best_cols, best_scale = cols, scale
+    return best_cols
+
+
 def build_compact_image(rows, avatar_cache):
-    """Many players: smaller cards in 2 (or 3) columns, so the picture is wide, not tall.
-    Discord shrinks tall pictures a lot, which makes the text too small to read."""
-    cols = 2 if len(rows) <= 16 else 3
+    """Many players: smaller cards in 1, 2 or 3 columns (whichever shows biggest in Discord)."""
+    cols = best_columns(len(rows))
     per_col = -(-len(rows) // cols)          # rows in each column, filled top to bottom
     width = CARD_W * cols
     CARD_H = 76
