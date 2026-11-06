@@ -1416,21 +1416,7 @@ async def untrack(interaction: discord.Interaction, player: str):
         await client.render_board(board)
     await interaction.response.send_message("Stopped tracking " + entry["name"] + " in this channel.",
                                             ephemeral=True)
-
-
-last_match_call = 0.0
-
-
-@client.tree.command(name="match", description="EXPERIMENTAL: try to see who is in the current match")
-@app_commands.describe(player="A player tracked in this channel, or a profile ID")
-@app_commands.autocomplete(player=tracked_name_choices)
-@app_commands.default_permissions(manage_guild=True)
-@app_commands.guild_only()
-async def match(interaction: discord.Interaction, player: str):
-    global last_match_call
-    if client.waiting_for_ticket or client.ubi is None:
-        await interaction.response.send_message(
-            "No working ticket right now. " + (client.stopped_reason or ""), ephemeral=True)
+    
         return
     pid = find_tracked(client.boards.get(interaction.channel_id), player)
     if not pid:
