@@ -62,6 +62,8 @@ Settings come from environment variables set in run_bot.bat:
     UBI_PLATFORM_APP_ID optional (sent as x-platform-appid, same as siege_presence.py)
     DATA_DIR            optional: folder for ticket.txt, remember.txt and tracked.json (use a
                         Railway volume)
+    DEBUG_PLAYER        optional: comma-separated player names; their raw presence data is
+                        printed to the logs whenever it changes
 
 This file needs siege_presence.py in the same folder. It waits (no repeated retrying) on 401/403
 until ticket.txt is updated. The list of boards and players is saved in tracked.json (no ticket
@@ -113,6 +115,7 @@ NETWORK_RETRY_GAP = 60    # after a login that failed only for network/Ubisoft-b
 MAX_LOGIN_FAILURES = 3    # failed logins in a row, then automatic login is switched off
 EARLY_REFUSAL = 300       # a ticket from a login that is refused within this many seconds counts as a failed login
 RENEW_EVERY = 5400        # seconds; renew the ticket proactively (every 90 minutes)
+
 
 def normalize_ticket(raw):
     """Cleans up a pasted ticket. Returns (auth, session_id, app_id, problem). When problem is
@@ -591,6 +594,7 @@ class SiegeBot(discord.Client):
         self.ticket_mtime = 0.0
         self.last_request = 0.0
         self.synced = False
+        self.debug_last = {}       # profile id -> last raw presence text logged (DEBUG_PLAYER)
         # automatic login (only used when UBI_EMAIL and UBI_PASSWORD are set)
         self.email = ""
         self.password = ""
@@ -1213,7 +1217,7 @@ class SiegeBot(discord.Client):
             fail_wait = self.poll
             self.login_failures = 0    # this ticket works
 
-                        problem = sp.graphql_error(payload)
+            problem = sp.graphql_error(payload)
             if problem:
                 print(sp.stamp() + "  Ubisoft rejected the query (" + problem[:100]
                       + "). Will try again next round.")
@@ -1222,8 +1226,6 @@ class SiegeBot(discord.Client):
             # DEBUG: log the raw presence data whenever it changes for the players in DEBUG_PLAYER
             debug_names = {n.strip().lower() for n in os.environ.get("DEBUG_PLAYER", "").split(",") if n.strip()}
             if debug_names:
-                if not hasattr(self, "debug_last"):
-                    self.debug_last = {}
                 for pid in ids:
                     pname = self.name_for(pid)
                     if pname.lower() not in debug_names:
@@ -1431,63 +1433,6 @@ async def untrack(interaction: discord.Interaction, player: str):
         await client.render_board(board)
     await interaction.response.send_message("Stopped tracking " + entry["name"] + " in this channel.",
                                             ephemeral=True)
-    
-        return
-    pid = find_tracked(client.boards.get(interaction.channel_id), player)
-    if not pid:
-        try:
-            pid = str(uuid.UUID(player.strip()))
-        except ValueError:
-            await interaction.response.send_message(
-                "That's not a name tracked in this channel or a profile ID.", ephemeral=True)
-            return
-    now = time.time()
-    if now - last_match_call < MIN_GAP:
-        await interaction.response.send_message(
-            "Please wait a few seconds before trying /match again.", ephemeral=True)
-        return
-    last_match_call = now
-
-    await interaction.response.defer(ephemeral=True)
-    auth, session_id, app_id = client.ubi
-    try:
-        payload = await asyncio.to_thread(sp.fetch_match_state, pid, auth, session_id, app_id)
-    except sp.AuthError:
-        await interaction.followup.send(
-            "Ubisoft refused this route (401/403). This may not be allowed with a browser "
-            "ticket, separately from the regular tracking, which still works.", ephemeral=True)
-        return
-    except sp.RetryLater:
-        await interaction.followup.send("Ubisoft is busy right now. Try again shortly.",
-                                        ephemeral=True)
-        return
-    except RuntimeError as e:
-        await interaction.followup.send("Unexpected reply from Ubisoft: " + str(e)[:200],
-                                        ephemeral=True)
-        return
-
-    guesses = sp.guess_match_players(payload)
-    lines = ["**EXPERIMENTAL** -- the shape of this reply is not documented, so this is a best "
-             "guess, not a confirmed roster."]
-    if guesses:
-        seen = set()
-        for gname, pid_found in guesses:
-            if pid_found in seen:
-                continue
-            seen.add(pid_found)
-            lines.append("- " + gname)
-    else:
-        lines.append("No player names were recognized in the reply (may still be in there "
-                     "under different field names -- see the attached file).")
-
-    path = os.path.join(FOLDER, "match_state_" + pid[:8] + ".json")
-    try:
-        with open(path, "w", encoding="utf-8") as f:
-            json.dump(payload, f, indent=2)
-        await interaction.followup.send("\n".join(lines)[:1900],
-                                        file=discord.File(path), ephemeral=True)
-    except OSError:
-        await interaction.followup.send("\n".join(lines)[:1900], ephemeral=True)
 
 
 @client.tree.command(name="tracking", description="List the players tracked in this channel")
