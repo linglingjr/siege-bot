@@ -58,7 +58,7 @@ Settings come from environment variables set in run_bot.bat:
     ALERT_USER_ID       optional: your Discord user ID (a number). When the ticket expires the
                         bot posts an alert in the first board's channel and pings you
     DISCORD_BOT_TOKEN   your bot's token (it is a password; never share it)
-    POLL_SECONDS        optional (default 25, never lower than 25)
+    POLL_SECONDS        optional (default 5, never lower than 5)
     UBI_PLATFORM_APP_ID optional (sent as x-platform-appid, same as siege_presence.py)
     DATA_DIR            optional: folder for ticket.txt, remember.txt and tracked.json (use a
                         Railway volume)
@@ -94,7 +94,7 @@ MAX_PLAYERS = PAGE_SIZE * MAX_PAGES   # 25 per channel (Discord allows 25 button
 AVATAR_URL = "https://ubisoft-avatars.akamaized.net/{pid}/default_146_146.png"
 NOTIFY_DELETE_AFTER = 30   # seconds before a queue ping deletes itself
 MAX_NOTIFY = 20           # people who can subscribe to one player
-MIN_GAP = 25      # seconds between Ubisoft requests, never lower
+MIN_GAP = 5       # seconds between Ubisoft requests, never lower
 FOLDER = os.path.dirname(os.path.abspath(__file__))
 # DATA_DIR is where ticket.txt and tracked.json live. Locally this is just the script's own
 # folder. On a host like Railway, set DATA_DIR to a mounted volume's path so both files survive
@@ -585,7 +585,7 @@ class SiegeBot(discord.Client):
         self.stopped_reason = ""   # set when Ubisoft refuses; cleared once ticket.txt changes
         self.waiting_for_ticket = False
         self.wake = None
-        self.poll = 25
+        self.poll = 5
         self.query_text = sp.GUESSED_QUERY
         self.ubi = None            # (auth, session id, app id)
         self.ticket_mtime = 0.0
@@ -1575,9 +1575,9 @@ def main():
         with open(query_file, "r", encoding="utf-8") as f:
             client.query_text = f.read()
     try:
-        client.poll = max(MIN_GAP, int(os.environ.get("POLL_SECONDS", "25")))
+        client.poll = max(MIN_GAP, int(os.environ.get("POLL_SECONDS", "5")))
     except ValueError:
-        client.poll = 25
+        client.poll = 5
 
     try:
         client.run(token)
