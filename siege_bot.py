@@ -1213,11 +1213,26 @@ class SiegeBot(discord.Client):
             fail_wait = self.poll
             self.login_failures = 0    # this ticket works
 
-            problem = sp.graphql_error(payload)
+                        problem = sp.graphql_error(payload)
             if problem:
                 print(sp.stamp() + "  Ubisoft rejected the query (" + problem[:100]
                       + "). Will try again next round.")
                 continue
+
+            # DEBUG: log the raw presence data whenever it changes for the players in DEBUG_PLAYER
+            debug_names = {n.strip().lower() for n in os.environ.get("DEBUG_PLAYER", "").split(",") if n.strip()}
+            if debug_names:
+                if not hasattr(self, "debug_last"):
+                    self.debug_last = {}
+                for pid in ids:
+                    pname = self.name_for(pid)
+                    if pname.lower() not in debug_names:
+                        continue
+                    user = sp.find_user(payload, pid)
+                    raw = json.dumps(user, sort_keys=True) if user else "NO USER IN REPLY"
+                    if raw != self.debug_last.get(pid):
+                        self.debug_last[pid] = raw
+                        print(sp.stamp() + "  RAW " + pname + ": " + raw[:2000])
 
             now = time.time()
             started_queue = []
