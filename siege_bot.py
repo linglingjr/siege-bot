@@ -327,16 +327,16 @@ HEAD_H = 60
 ROW_H = 134
 AVATAR_SIZE = 84
 ACT_X = 410
-BG = (13, 16, 28)             # deep navy
-ROW_BG = (24, 29, 47)         # slightly lighter card
-HEAD_COLOUR = (150, 160, 255)  # soft indigo
-WHITE = (241, 244, 255)
-SOFT = (176, 187, 214)
-GREY = (113, 124, 150)
-ACCENT = (99, 102, 241)       # indigo line under the header
-TILE_BG = (38, 46, 82)        # letter tile when there is no profile picture
-STATE_COLOUR = {"match": (255, 94, 110), "queue": (255, 181, 71), "lobby": (84, 214, 232),
-                "unknown": (113, 124, 150), "wait": (113, 124, 150)}
+BG = (12, 18, 18)             # near-black green
+ROW_BG = (22, 33, 32)         # tile colour
+HEAD_COLOUR = (94, 234, 190)  # mint
+WHITE = (240, 249, 246)
+SOFT = (168, 192, 186)
+GREY = (108, 132, 127)
+ACCENT = (45, 212, 160)       # mint accent
+TILE_BG = (30, 52, 49)        # letter tile when there is no profile picture
+STATE_COLOUR = {"match": (255, 84, 140), "queue": (250, 204, 21), "lobby": (52, 211, 153),
+                "unknown": (108, 132, 127), "wait": (108, 132, 127)}
 STATE_LABEL = {"match": "in match", "queue": "queuing", "lobby": "in lobby",
                "unknown": "unknown", "wait": "waiting"}
 FONT_FILES = {
