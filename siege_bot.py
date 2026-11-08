@@ -8,6 +8,11 @@ so on (up to 25 players per channel). Under each picture there is one button per
 (or starts queuing) (press again to turn it off). The ping is posted in that board's channel and deletes
 itself after 30 seconds.
 
+MATCH DETECTION: when two or more players on a board seem to be in the same match (same mode,
+rounds within 1 of each other, match starts close together), the bot posts one "Match detected"
+message in that channel, edits it as players join or leave, and deletes it when the match ends.
+Set MATCH_DETECTION=off to turn it off.
+
 Boards are independent: every channel has its own list of players, its own message and its own
 buttons. The same player can be tracked in several channels. The bot still sends only ONE Ubisoft
 presence request per round, for every player on every board combined (each player once).
@@ -76,6 +81,7 @@ import hashlib
 import io
 import json
 import os
+import re
 import sys
 import time
 import uuid
@@ -490,6 +496,58 @@ def local_time_text(ts):
     return moment.strftime("%I:%M %p %Z").lstrip("0")
 
 
+# ---------- match detection ----------
+MATCH_START_WINDOW = 600     # seconds: two players' match starts must be this close to be grouped
+MATCH_UNKNOWN_GRACE = 90     # seconds an "unknown" blip still counts as being in the match
+MATCH_COLOUR = 0xFF548C
+ROUND_RE = re.compile(r"round\s+(\d+)\s*/\s*(\d+)", re.I)
+
+
+def parse_match_text(text):
+    """'Legend Division - Round 4/12' -> ('Legend Division', (4, 12)). The mode is the first
+    part; the round is None when the text has no 'Round x/y'."""
+    parts = [p.strip() for p in str(text).split(" - ") if p.strip()]
+    label = parts[0] if parts else ""
+    m = ROUND_RE.search(str(text))
+    return label, ((int(m.group(1)), int(m.group(2))) if m else None)
+
+
+def same_match(a, b):
+    """Do two players' activities look like the same match? Same mode, rounds within 1 of each
+    other (polls are not perfectly in step), and match starts close together when both are known."""
+    if a["label"].lower() != b["label"].lower():
+        return False
+    if (a["round"] is None) != (b["round"] is None):
+        return False
+    if a["round"] and abs(a["round"][0] - b["round"][0]) > 1:
+        return False
+    if a["start"] and b["start"] and abs(a["start"] - b["start"]) > MATCH_START_WINDOW:
+        return False
+    return True
+
+
+def group_matches(infos):
+    """infos: profile id -> match info dict. Returns lists of profile ids (2 or more each)
+    that look like the same match, in the order given."""
+    ids = list(infos)
+    parent = {pid: pid for pid in ids}
+
+    def find(x):
+        while parent[x] != x:
+            parent[x] = parent[parent[x]]
+            x = parent[x]
+        return x
+
+    for i, a in enumerate(ids):
+        for b in ids[i + 1:]:
+            if same_match(infos[a], infos[b]):
+                parent[find(a)] = find(b)
+    groups = {}
+    for pid in ids:
+        groups.setdefault(find(pid), []).append(pid)
+    return [g for g in groups.values() if len(g) >= 2]
+
+
 class Board:
     """One status message in one channel, with its own list of players.
 
@@ -544,6 +602,7 @@ class SiegeBot(discord.Client):
         self.last_request = 0.0
         self.synced = False
         self.debug_last = {}       # profile id -> last raw presence text logged (DEBUG_PLAYER)
+        self.matches = {}          # channel id -> list of live shared-match groups
         # automatic login (only used when UBI_EMAIL and UBI_PASSWORD are set)
         self.email = ""
         self.password = ""
@@ -630,6 +689,12 @@ class SiegeBot(discord.Client):
             return
         migrated = False
         if isinstance(data, dict):
+            for ref in data.get("match_messages") or []:
+                try:
+                    self.legacy.append({"channel_id": int(ref["channel_id"]),
+                                        "message_id": int(ref["message_id"])})
+                except (KeyError, ValueError, TypeError):
+                    pass
             alert = data.get("alert")
             if isinstance(alert, dict):
                 try:
@@ -664,6 +729,9 @@ class SiegeBot(discord.Client):
 
     def save(self):
         data = {"alert": self.alert,
+                "match_messages": [{"channel_id": cid, "message_id": g["message_id"]}
+                                   for cid, groups in self.matches.items() for g in groups
+                                   if g.get("message_id")],
                 "boards": [{"channel_id": b.channel_id, "message_ids": b.message_ids,
                             "players": [{"profile_id": pid, "name": p["name"],
                                          "notify": sorted(p["notify"])}
@@ -782,6 +850,126 @@ class SiegeBot(discord.Client):
                                delete_after=NOTIFY_DELETE_AFTER)
         except discord.HTTPException:
             print(sp.stamp() + "  Could not post the ping.")
+
+    # ---------- match detection ----------
+    def match_info(self, pid, now):
+        """How this player's current match looks, or None when they are not in one."""
+        st = self.presence.get(pid)
+        if not st or not st.get("status"):
+            return None
+        kind = classify(st["status"])
+        if kind == "match":
+            text = st["status"]
+        elif (kind == "unknown" and st.get("last_kind") == "match" and st.get("match_text")
+              and now - st["since"] < MATCH_UNKNOWN_GRACE):
+            text = st["match_text"]       # a short unknown blip: keep the last known match
+        else:
+            return None
+        label, rnd = parse_match_text(text)
+        return {"label": label, "round": rnd, "start": st.get("match_started")}
+
+    def match_embed(self, board, group, now):
+        names = [board.players[pid]["name"] for pid in board.players if pid in group["members"]]
+        infos = [self.match_info(pid, now) for pid in group["members"]]
+        infos = [i for i in infos if i]
+        label = infos[0]["label"].upper() if infos else ""
+        rounds = [i["round"] for i in infos if i["round"]]
+        detail = label
+        if rounds:
+            best = max(rounds)
+            detail += (" \u00B7 " if detail else "") + "Round " + str(best[0]) + "/" + str(best[1])
+        embed = discord.Embed(
+            title="Match detected",
+            description=("**" + str(len(names)) + " players** \u00B7 IN MATCH \u00B7 "
+                         + local_time_text(group["since"])
+                         + "\n\nPossible shared match:\n"
+                         + "\n".join("\u2022 " + n for n in names)),
+            colour=MATCH_COLOUR)
+        embed.set_footer(text=(detail + " \u00B7 " if detail else "")
+                         + "Best guess from matching mode, round and start time")
+        return embed, (tuple(names), detail)
+
+    async def post_match(self, board, group, now):
+        embed, sig = self.match_embed(board, group, now)
+        if sig == group.get("sig") and group.get("message_id"):
+            return
+        try:
+            channel = self.get_channel(board.channel_id) or await self.fetch_channel(board.channel_id)
+            if group.get("message_id"):
+                try:
+                    await channel.get_partial_message(group["message_id"]).edit(
+                        content=None, embed=embed)
+                    group["sig"] = sig
+                    return
+                except discord.NotFound:
+                    group["message_id"] = None
+            message = await channel.send(embed=embed,
+                                         allowed_mentions=discord.AllowedMentions.none())
+            group["message_id"] = message.id
+            group["sig"] = sig
+            self.save()
+        except discord.HTTPException:
+            print(sp.stamp() + "  Could not post or update a match detection message.")
+
+    async def delete_match(self, channel_id, group):
+        mid = group.get("message_id")
+        if not mid:
+            return
+        try:
+            channel = self.get_channel(channel_id) or await self.fetch_channel(channel_id)
+            await channel.get_partial_message(mid).delete()
+        except discord.HTTPException:
+            pass  # already gone, or no permission: not a problem
+
+    async def update_matches(self):
+        """Looks for two or more tracked players on a board who seem to be in the same match,
+        and keeps one message per group in that board's channel (edited as the group changes,
+        deleted when the match seems to be over)."""
+        if os.environ.get("MATCH_DETECTION", "").strip().lower() in ("0", "off", "false", "no"):
+            return
+        if self.waiting_for_ticket:
+            return  # statuses are stale while tracking is stopped
+        now = time.time()
+        changed = False
+        for cid in [c for c in self.matches if c not in self.boards]:
+            for group in self.matches.pop(cid):
+                await self.delete_match(cid, group)
+            changed = True
+        for board in list(self.boards.values()):
+            infos = {}
+            for pid in board.players:
+                info = self.match_info(pid, now)
+                if info:
+                    infos[pid] = info
+            found = group_matches(infos)
+            old_groups = self.matches.get(board.channel_id, [])
+            unused = list(old_groups)
+            current = []
+            for members in found:
+                mset = set(members)
+                best, best_overlap = None, 0
+                for old in unused:
+                    overlap = len(mset & old["members"])
+                    if overlap > best_overlap:
+                        best, best_overlap = old, overlap
+                if best is not None:
+                    unused.remove(best)
+                    group = best
+                    group["members"] = mset
+                else:
+                    group = {"members": mset, "since": now, "message_id": None, "sig": None}
+                starts = [infos[pid]["start"] for pid in members if infos[pid]["start"]]
+                if starts:
+                    group["since"] = min(starts)
+                current.append(group)
+                await self.post_match(board, group, now)
+            for old in unused:
+                await self.delete_match(board.channel_id, old)
+                changed = True
+            if current or board.channel_id in self.matches:
+                self.matches[board.channel_id] = current
+        if changed:
+            self.save()
 
     @staticmethod
     def board_is_tidy(board):
@@ -1234,12 +1422,20 @@ class SiegeBot(discord.Client):
                                 pings.append((pid, "queue"))
                             elif prev_kind == "match" and new_kind == "lobby":
                                 pings.append((pid, "left"))
+                        if new_kind == "match":
+                            st["match_text"] = status
+                            if prev_kind != "match":
+                                # None = already in a match when the bot first saw them
+                                st["match_started"] = now if prev_kind is not None else None
+                        else:
+                            st["match_started"] = None
                         st["last_kind"] = new_kind
                     st["status"] = status
                     st["since"] = now
                     print(sp.stamp() + "  " + self.name_for(pid) + ": " + status)
                 st["checked"] = now
             await self.render_all()
+            await self.update_matches()
             for pid, kind in pings:
                 for board in list(self.boards.values()):
                     entry = board.players.get(pid)
