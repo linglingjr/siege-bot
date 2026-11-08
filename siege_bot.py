@@ -4,8 +4,8 @@ Each channel that you /track someone in gets its own status message: a dark pict
 player's profile picture, name, state and activity. A message holds up to 5 players; when you
 /track a 6th person, the bot posts a SECOND message (with its own picture) under the first, and
 so on (up to 25 players per channel). Under each picture there is one button per player on it
-("\U0001F514 Name"). Anyone can press it to be pinged when that player starts
-queuing (press again to turn it off). The ping is posted in that board's channel and deletes
+("\U0001F514 Name"). Anyone can press it to be pinged when that player gets out of a game
+(or starts queuing) (press again to turn it off). The ping is posted in that board's channel and deletes
 itself after 30 seconds.
 
 Boards are independent: every channel has its own list of players, its own message and its own
@@ -415,119 +415,68 @@ def paste_avatar(img, x, y, size, row, avatar_cache, radius):
     img.paste(tile, (x, y), mask)
 
 
-BIG_MAX_ROWS = 4     # up to this many players: the big, roomy table
-CARD_W = 560         # compact layout: width of one column
-CARD_H = 76
-CARD_HEAD_H = 46
+TILE_W = 340         # one player tile
+TILE_H = 116
+PAD = 12             # edge of the picture
+GAP = 10             # space between tiles
 
 
-def build_big_image(rows, avatar_cache):
-    ROW_H = 134
-    shift = 0
-    height = HEAD_H + ROW_H * len(rows) + 6
-    img = Image.new("RGB", (IMG_W, height), BG)
-    d = ImageDraw.Draw(img)
-    head_font = get_font(26)
-    d.text((38, 16), "Player", fill=HEAD_COLOUR, font=head_font)
-    d.text((ACT_X, 16), "Activity", fill=HEAD_COLOUR, font=head_font)
-    d.rounded_rectangle([10, HEAD_H - 4, IMG_W - 10, HEAD_H - 2], radius=1, fill=ACCENT)
-
-    for i, row in enumerate(rows):
-        top = HEAD_H + i * ROW_H
-        bottom = top + ROW_H - 4
-        colour = STATE_COLOUR[row["kind"]]
-        d.rounded_rectangle([10, top + 2, IMG_W - 10, bottom], radius=16, fill=ROW_BG)
-        d.rounded_rectangle([20, top + 16, 25, bottom - 14], radius=3, fill=colour)
-
-        ax, ay = 38, top + (ROW_H - 4 - AVATAR_SIZE) // 2
-        paste_avatar(img, ax, ay, AVATAR_SIZE, row, avatar_cache, 8)
-
-        tx = ax + AVATAR_SIZE + 18
-        name_font = fit_font(d, row["name"], 34, ACT_X - tx - 16, bold=True)
-        d.text((tx, top + 26 + shift), row["name"], fill=WHITE, font=name_font)
-        d.text((tx, top + 26 + 46 + shift), STATE_LABEL[row["kind"]], fill=colour,
-               font=get_font(26))
-
-        big, small = row["big"], row["small"]
-        y = top + 14
-        d.text((ACT_X, y), big, fill=WHITE,
-               font=fit_font(d, big, 28, IMG_W - ACT_X - 20, bold=(row["kind"] != "unknown")))
-        y += 40
-        if small:
-            d.text((ACT_X, y), small, fill=SOFT, font=fit_font(d, small, 24, IMG_W - ACT_X - 20))
-        d.text((ACT_X, bottom - 36), row["time"], fill=GREY, font=get_font(22))
-    out = io.BytesIO()
-    img.save(out, format="PNG")
-    return out.getvalue()
+def blend(colour, base, amount):
+    """Mixes a colour into a base colour (amount 0..1) for soft chip backgrounds."""
+    return tuple(int(base[i] * (1 - amount) + colour[i] * amount) for i in range(3))
 
 
-def best_columns(count):
-    """Picks how many columns make the text biggest on screen. Discord shows a picture at most
-    about 550 wide and 400 tall and shrinks it to fit, so wide pictures AND tall pictures both
-    end up with small text. This tries 1, 2 and 3 columns and keeps the one that is shrunk least."""
-    best_cols, best_scale = 1, 0.0
-    for cols in (1, 2, 3):
-        per_col = -(-count // cols)
-        width = CARD_W * cols
-        height = CARD_HEAD_H + per_col * CARD_H + 4
-        scale = min(1.0, 550.0 / width, 400.0 / height)
-        if scale > best_scale + 0.01:        # a tie keeps the smaller number of columns
-            best_cols, best_scale = cols, scale
-    return best_cols
+def draw_tile(img, d, x0, y0, row, avatar_cache):
+    """One player tile: round picture with a coloured ring, name, state chip, activity line."""
+    colour = STATE_COLOUR[row["kind"]]
+    d.rounded_rectangle([x0, y0, x0 + TILE_W - 1, y0 + TILE_H - 1], radius=20, fill=ROW_BG)
 
+    av = 60
+    ax, ay = x0 + 20, y0 + 18
+    d.ellipse([ax - 5, ay - 5, ax + av + 4, ay + av + 4], outline=colour, width=3)
+    paste_avatar(img, ax, ay, av, row, avatar_cache, av // 2)
 
-def build_compact_image(rows, avatar_cache):
-    """Many players: smaller cards in 1, 2 or 3 columns (whichever shows biggest in Discord)."""
-    cols = best_columns(len(rows))
-    per_col = -(-len(rows) // cols)          # rows in each column, filled top to bottom
-    width = CARD_W * cols
-    CARD_H = 76
-    shift = 0
-    height = CARD_HEAD_H + per_col * CARD_H + 4
-    img = Image.new("RGB", (width, height), BG)
-    d = ImageDraw.Draw(img)
-    head_font = get_font(22)
-    av = 56
-    name_x_off = 22 + av + 12
-    act_off = 262
-    for c in range(cols):
-        x0 = c * CARD_W
-        d.text((x0 + name_x_off, 11), "Player", fill=HEAD_COLOUR, font=head_font)
-        d.text((x0 + act_off + 14, 11), "Activity", fill=HEAD_COLOUR, font=head_font)
-    d.rounded_rectangle([8, CARD_HEAD_H - 4, width - 8, CARD_HEAD_H - 2], radius=1, fill=ACCENT)
+    tx = x0 + 100
+    name_font = fit_font(d, row["name"], 22, TILE_W - 100 - 16, bold=True)
+    d.text((tx, y0 + 16), row["name"], fill=WHITE, font=name_font)
 
-    for i, row in enumerate(rows):
-        c, r = divmod(i, per_col)
-        x0 = c * CARD_W
-        top = CARD_HEAD_H + r * CARD_H
-        bottom = top + CARD_H - 4
-        colour = STATE_COLOUR[row["kind"]]
-        d.rounded_rectangle([x0 + 5, top + 1, x0 + CARD_W - 11, bottom], radius=12, fill=ROW_BG)
-        d.rounded_rectangle([x0 + 12, top + 11, x0 + 15, bottom - 10], radius=2, fill=colour)
-        paste_avatar(img, x0 + 22, top + (CARD_H - 4 - av) // 2, av, row, avatar_cache, 8)
+    label = STATE_LABEL[row["kind"]].upper()
+    chip_font = get_font(13, True)
+    chip_w = int(d.textlength(label, font=chip_font)) + 22
+    d.rounded_rectangle([tx, y0 + 50, tx + chip_w, y0 + 72], radius=11,
+                        fill=blend(colour, ROW_BG, 0.28))
+    d.text((tx + chip_w // 2, y0 + 61), label, fill=colour, font=chip_font, anchor="mm")
+    if row["time"]:
+        d.text((x0 + TILE_W - 16, y0 + 61), row["time"], fill=GREY, font=get_font(13),
+               anchor="rm")
 
-        nx = x0 + name_x_off
-        d.text((nx, top + 8 + shift), row["name"], fill=WHITE,
-               font=fit_font(d, row["name"], 26, act_off - name_x_off - 10, bold=True))
-        d.text((nx, top + 42 + shift), STATE_LABEL[row["kind"]], fill=colour, font=get_font(21))
-
-        ax_ = x0 + act_off + 14
-        room = CARD_W - act_off - 30
-        d.text((ax_, top + 6), row["big"], fill=WHITE,
-               font=fit_font(d, row["big"], 22, room, bold=(row["kind"] != "unknown")))
-        if row["small"]:
-            d.text((ax_, top + 30), row["small"], fill=SOFT, font=fit_font(d, row["small"], 19, room))
-        d.text((ax_, top + 50), row["time"], fill=GREY, font=get_font(18))
-    out = io.BytesIO()
-    img.save(out, format="PNG")
-    return out.getvalue()
+    if row["kind"] in ("unknown", "wait"):
+        line, line_colour = "Activity unavailable", GREY
+    else:
+        line = row["big"] + ((" \u00B7 " + row["small"]) if row["small"] else "")
+        line_colour = SOFT
+    d.rounded_rectangle([x0 + 18, y0 + 86, x0 + TILE_W - 18, y0 + 87], radius=1,
+                        fill=blend(colour, ROW_BG, 0.35))
+    d.text((x0 + 20, y0 + 93), line, fill=line_colour,
+           font=fit_font(d, line, 16, TILE_W - 40, bold=False))
 
 
 def build_board_image(rows, avatar_cache):
-    """Draws the dark status table and returns it as PNG bytes. Runs in a worker thread."""
-    if len(rows) <= BIG_MAX_ROWS:
-        return build_big_image(rows, avatar_cache)
-    return build_compact_image(rows, avatar_cache)
+    """Draws the status board (a grid of player tiles) and returns PNG bytes.
+    Runs in a worker thread. One column for 1-2 players, two columns for more."""
+    count = len(rows)
+    cols = 1 if count <= 2 else 2
+    nrows = -(-count // cols)
+    width = PAD * 2 + cols * TILE_W + (cols - 1) * GAP
+    height = PAD * 2 + nrows * TILE_H + (nrows - 1) * GAP
+    img = Image.new("RGB", (width, height), BG)
+    d = ImageDraw.Draw(img)
+    for i, row in enumerate(rows):
+        r, c = divmod(i, cols)
+        draw_tile(img, d, PAD + c * (TILE_W + GAP), PAD + r * (TILE_H + GAP), row, avatar_cache)
+    out = io.BytesIO()
+    img.save(out, format="PNG")
+    return out.getvalue()
 
 
 def local_time_text(ts):
@@ -807,33 +756,34 @@ class SiegeBot(discord.Client):
         user_id = interaction.user.id
         if user_id in entry["notify"]:
             entry["notify"].discard(user_id)
-            reply = "Okay, I won't ping you when " + entry["name"] + " starts queuing."
+            reply = "Okay, I won't ping you about " + entry["name"] + " any more."
         elif len(entry["notify"]) >= MAX_NOTIFY:
             await interaction.response.send_message(
                 "Too many people are already subscribed to " + entry["name"] + ".", ephemeral=True)
             return
         else:
             entry["notify"].add(user_id)
-            reply = ("Okay, I'll ping you when " + entry["name"] + " starts queuing. "
-                     "Press the button again to turn it off.")
+            reply = ("Okay, I'll ping you when " + entry["name"] + " gets out of a game "
+                     "(or starts queuing). Press the button again to turn it off.")
         self.save()
         await interaction.response.send_message(reply, ephemeral=True)
         await self.render_board(board, stopped=self.stopped_text())
 
-    async def notify_queue(self, board, entry):
+    async def notify_ping(self, board, entry, kind):
         """Pings everyone subscribed to this player on this board. Deletes itself after 30 seconds."""
         if not entry["notify"]:
             return
         users = sorted(entry["notify"])
+        what = "is queuing!" if kind == "queue" else "just got out of a game!"
         text = ("\U0001F514 " + " ".join("<@" + str(u) + ">" for u in users)
-                + " **" + entry["name"] + "** is queuing!")
+                + " **" + entry["name"] + "** " + what)
         mentions = discord.AllowedMentions(users=[discord.Object(id=u) for u in users])
         try:
             channel = self.get_channel(board.channel_id) or await self.fetch_channel(board.channel_id)
             await channel.send(text[:1900], allowed_mentions=mentions,
                                delete_after=NOTIFY_DELETE_AFTER)
         except discord.HTTPException:
-            print(sp.stamp() + "  Could not post the queue ping.")
+            print(sp.stamp() + "  Could not post the ping.")
 
     async def render_board(self, board, stopped="", force=False):
         """Brings every message of one board up to date, editing only the ones that changed.
@@ -1237,26 +1187,34 @@ class SiegeBot(discord.Client):
                         print(sp.stamp() + "  RAW " + pname + ": " + raw[:2000])
 
             now = time.time()
-            started_queue = []
+            pings = []   # (profile id, "queue" or "left")
             for pid in ids:
                 st = self.presence.get(pid)
                 if st is None:
                     continue  # removed while the request was running
                 status = sp.describe_state(sp.pick_status(payload, pid, sp.SIEGE_SPACE_IDS))
                 if status != st["status"]:
-                    if (st["status"] is not None and classify(status) == "queue"
-                            and classify(st["status"]) != "queue"):
-                        started_queue.append(pid)
+                    new_kind = classify(status)
+                    # Unknown/waiting never counts as a real state, so a brief "unknown"
+                    # between a match and the menu does not hide the ping.
+                    if new_kind not in ("unknown", "wait"):
+                        prev_kind = st.get("last_kind")
+                        if prev_kind is not None:
+                            if new_kind == "queue" and prev_kind != "queue":
+                                pings.append((pid, "queue"))
+                            elif prev_kind == "match" and new_kind == "lobby":
+                                pings.append((pid, "left"))
+                        st["last_kind"] = new_kind
                     st["status"] = status
                     st["since"] = now
                     print(sp.stamp() + "  " + self.name_for(pid) + ": " + status)
                 st["checked"] = now
             await self.render_all()
-            for pid in started_queue:
+            for pid, kind in pings:
                 for board in list(self.boards.values()):
                     entry = board.players.get(pid)
                     if entry:
-                        await self.notify_queue(board, entry)
+                        await self.notify_ping(board, entry, kind)
 
 
 client = SiegeBot()
