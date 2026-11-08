@@ -417,8 +417,8 @@ def paste_avatar(img, x, y, size, row, avatar_cache, radius):
 
 TILE_W = 340         # one player tile
 TILE_H = 116
-PAD = 12             # edge of the picture
-GAP = 10             # space between tiles
+PAD = 6              # edge of the picture
+GAP = 8              # space between tiles
 
 
 def blend(colour, base, amount):
@@ -730,8 +730,6 @@ class SiegeBot(discord.Client):
             lines.append("-# Updates about every " + str(self.poll) + "s  \u00B7  Unknown does not mean "
                          "offline. Privacy settings can hide status."
                          + ("  \u00B7  Page 1/" + str(len(pages)) if len(pages) > 1 else ""))
-        else:
-            lines.append("-# Page " + str(page + 1) + "/" + str(len(pages)))
         png = None
         if rows:
             png = await asyncio.to_thread(build_board_image, rows, self.avatars)
@@ -785,6 +783,29 @@ class SiegeBot(discord.Client):
         except discord.HTTPException:
             print(sp.stamp() + "  Could not post the ping.")
 
+    @staticmethod
+    def board_is_tidy(board):
+        """True when a board's messages are in order and were posted close together (Discord
+        only stacks messages without gaps when they come from the same sender within minutes).
+        A message ID encodes its time, so this needs no request to Discord."""
+        ids = board.message_ids
+        if len(ids) < 2:
+            return True
+        if ids != sorted(ids):
+            return False
+        return (ids[-1] - ids[0]) >> 22 < 5 * 60 * 1000   # under 5 minutes apart
+
+    async def delete_board_messages(self, channel, board):
+        """Deletes every message of a board (the board is then re-posted from page 1)."""
+        for mid in list(board.message_ids):
+            try:
+                await channel.get_partial_message(mid).delete()
+            except discord.HTTPException:
+                pass  # already gone, or no permission: not a problem
+        board.message_ids = []
+        board.render_sigs = {}
+        self.save()
+
     async def render_board(self, board, stopped="", force=False):
         """Brings every message of one board up to date, editing only the ones that changed.
         Posts a new message when there are more pages than messages, deletes spare messages
@@ -804,6 +825,14 @@ class SiegeBot(discord.Client):
         except discord.HTTPException as e:
             print(sp.stamp() + "  Could not reach a status channel (HTTP " + str(e.status) + ").")
             return
+
+        # Keep a board's messages together and in order, so Discord stacks them with no gaps.
+        # If a page was added later, one was re-posted on its own, or they are out of order,
+        # delete them all and post the whole board again in one go.
+        if board.message_ids and (len(board.message_ids) < len(pages)
+                                  or not self.board_is_tidy(board)):
+            await self.delete_board_messages(channel, board)
+            print(sp.stamp() + "  Re-posting a status board so its messages sit together.")
 
         # Fewer pages than messages (someone was untracked): delete the spare messages.
         while len(board.message_ids) > len(pages):
@@ -834,10 +863,11 @@ class SiegeBot(discord.Client):
                         await channel.get_partial_message(board.message_ids[index]).edit(
                             content=text, attachments=files(), embeds=[], view=view)
                     except discord.NotFound:
-                        message = await channel.send(content=text, files=files(), view=view)
-                        board.message_ids[index] = message.id
-                        self.save()
-                        print(sp.stamp() + "  A status message was deleted, so a new one was posted.")
+                        # Somebody deleted a status message: re-post the whole board in order.
+                        await self.delete_board_messages(channel, board)
+                        print(sp.stamp() + "  A status message was deleted, so the board is re-posted.")
+                        await self.render_board(board, stopped=stopped, force=True)
+                        return
                 else:
                     message = await channel.send(content=text, files=files(), view=view)
                     board.message_ids.append(message.id)
