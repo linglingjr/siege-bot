@@ -8,6 +8,10 @@ so on (up to 25 players per channel). Under each picture there is one button per
 (or starts queuing) (press again to turn it off). The ping is posted in that board's channel and deletes
 itself after 30 seconds.
 
+NAME UPDATES: the bot rechecks each tracked player's Ubisoft name in the background (one player
+every 30 seconds, rotating) and updates the boards when somebody changes their name. Names you
+typed yourself with /track ... name:... are never replaced.
+
 MATCH DETECTION: when two or more players on a board seem to be in the same match (same mode,
 rounds within 1 of each other, match starts close together), the bot posts one "Match detected"
 message in that channel, edits it as players join or leave, and deletes it when the match ends.
@@ -121,6 +125,7 @@ NETWORK_RETRY_GAP = 60    # after a login that failed only for network/Ubisoft-b
 MAX_LOGIN_FAILURES = 3    # failed logins in a row, then automatic login is switched off
 EARLY_REFUSAL = 300       # a ticket from a login that is refused within this many seconds counts as a failed login
 RENEW_EVERY = 5400        # seconds; renew the ticket proactively (every 90 minutes)
+NAME_CHECK_GAP = 30       # seconds between name checks (one player per check, rotating)
 
 
 def normalize_ticket(raw):
@@ -551,7 +556,8 @@ def group_matches(infos):
 class Board:
     """One status message in one channel, with its own list of players.
 
-    players: profile id -> {"name": str, "notify": set of Discord user ids}
+    players: profile id -> {"name": str, "notify": set of Discord user ids, "custom": bool}
+    "custom" is True when the name was typed by hand with /track (it is never auto-updated).
     The live activity text of each player is NOT stored here; it is shared by all boards
     (SiegeBot.presence), so a player on two boards is only asked about once.
     """
@@ -603,6 +609,8 @@ class SiegeBot(discord.Client):
         self.synced = False
         self.debug_last = {}       # profile id -> last raw presence text logged (DEBUG_PLAYER)
         self.matches = {}          # channel id -> list of live shared-match groups
+        self.name_cursor = 0       # which player gets the next name check
+        self.last_name_check = 0.0
         # automatic login (only used when UBI_EMAIL and UBI_PASSWORD are set)
         self.email = ""
         self.password = ""
@@ -636,6 +644,39 @@ class SiegeBot(discord.Client):
                 return board.players[pid]["name"]
         return "Player " + pid[:8]
 
+    async def refresh_one_name(self):
+        """Asks Ubisoft for ONE tracked player's current name (rotating through everyone) and
+        updates every board that shows that player, unless the name was typed by hand with
+        /track. Returns True if a name changed."""
+        if self.ubi is None or self.waiting_for_ticket:
+            return False
+        pids = [pid for pid in self.all_pids()
+                if any(pid in b.players and not b.players[pid].get("custom")
+                       for b in self.boards.values())]
+        if not pids:
+            return False
+        self.name_cursor %= len(pids)
+        pid = pids[self.name_cursor]
+        self.name_cursor += 1
+        auth, session_id, app_id = self.ubi
+        try:
+            new_name = await asyncio.to_thread(sp.fetch_profile_name, pid, auth, session_id, app_id)
+        except (sp.AuthError, sp.RetryLater):
+            return False       # the normal poll handles ticket problems
+        if not new_name:
+            return False
+        new_name = new_name[:40]
+        changed = False
+        for board in self.boards.values():
+            entry = board.players.get(pid)
+            if entry and not entry.get("custom") and entry["name"] != new_name:
+                print(sp.stamp() + "  Name changed: " + entry["name"] + " -> " + new_name)
+                entry["name"] = new_name
+                changed = True
+        if changed:
+            self.save()
+        return changed
+
     def prune_status(self):
         """Forgets the live status of players no board tracks any more."""
         keep = set(self.all_pids())
@@ -658,7 +699,7 @@ class SiegeBot(discord.Client):
                     except (ValueError, TypeError):
                         pass
                 board.players[pid] = {"name": str(item.get("name") or "Tracked player")[:40],
-                                      "notify": notify}
+                                      "notify": notify, "custom": bool(item.get("custom"))}
                 self.ensure_status(pid)
             except (KeyError, ValueError, TypeError):
                 continue
@@ -734,6 +775,7 @@ class SiegeBot(discord.Client):
                                    if g.get("message_id")],
                 "boards": [{"channel_id": b.channel_id, "message_ids": b.message_ids,
                             "players": [{"profile_id": pid, "name": p["name"],
+                                         "custom": bool(p.get("custom")),
                                          "notify": sorted(p["notify"])}
                                         for pid, p in b.players.items()]}
                            for b in self.boards.values()]}
@@ -1434,6 +1476,11 @@ class SiegeBot(discord.Client):
                     st["since"] = now
                     print(sp.stamp() + "  " + self.name_for(pid) + ": " + status)
                 st["checked"] = now
+            # Pick up name changes: one player is rechecked every NAME_CHECK_GAP seconds.
+            if time.time() - self.last_name_check >= NAME_CHECK_GAP:
+                self.last_name_check = time.time()
+                await self.refresh_one_name()
+                self.last_request = time.time()
             await self.render_all()
             await self.update_matches()
             for pid, kind in pings:
@@ -1530,7 +1577,8 @@ async def track(interaction: discord.Interaction, player: str, name: Optional[st
             pass  # not fatal here: fall through to the "Player xxxxxxxx" fallback below
     display = display or ("Player " + pid[:8])
     client.ensure_status(pid)
-    entry = {"name": display, "notify": set()}
+    # "custom" = you typed the name yourself, so it is never replaced by the automatic name updates.
+    entry = {"name": display, "notify": set(), "custom": bool((name or "").strip())}
 
     if board is None:
         # First player in this channel: post this channel's own status message.
