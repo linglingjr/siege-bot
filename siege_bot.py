@@ -148,9 +148,13 @@ SLOT_ROLE_VARS = (("SLOT_ROLE_5", 5), ("SLOT_ROLE_10", 10),
                   ("SLOT_ROLE_15", 15), ("SLOT_ROLE_20", 20))
 
 
+SAVED_SLOT_ROLES = {}     # role id -> slots, made by /setup and kept in tracked.json
+
+
 def slot_role_map():
-    """Role ID -> number of slots, from the SLOT_ROLE_* settings that are filled in."""
-    mapping = {}
+    """Role ID -> number of slots, from /setup (saved in tracked.json) plus any SLOT_ROLE_*
+    settings that are filled in (those win if both name the same role)."""
+    mapping = dict(SAVED_SLOT_ROLES)
     for var, slots in SLOT_ROLE_VARS:
         value = os.environ.get(var, "").strip()
         if value.isdigit():
@@ -888,6 +892,13 @@ class SiegeBot(discord.Client):
                                         "message_id": int(ref["message_id"])})
                 except (KeyError, ValueError, TypeError):
                     pass
+            saved_roles = data.get("slot_roles")
+            if isinstance(saved_roles, dict):
+                for rid, slots in saved_roles.items():
+                    try:
+                        SAVED_SLOT_ROLES[int(rid)] = int(slots)
+                    except (ValueError, TypeError):
+                        pass
             alert = data.get("alert")
             if isinstance(alert, dict):
                 try:
@@ -922,6 +933,7 @@ class SiegeBot(discord.Client):
 
     def save(self):
         data = {"alert": self.alert,
+                "slot_roles": {str(rid): slots for rid, slots in SAVED_SLOT_ROLES.items()},
                 "match_messages": [{"channel_id": cid, "message_id": g["message_id"]}
                                    for cid, groups in self.matches.items() for g in groups
                                    if g.get("message_id")],
@@ -1923,6 +1935,60 @@ async def setowner(interaction: discord.Interaction, user: discord.Member):
         info = " Their limit is " + str(board.limit) + " slots."
     await interaction.followup.send(user.display_name + " now owns this channel." + info,
                                     ephemeral=True)
+
+
+@client.tree.command(name="setup",
+                     description="Owner only: create the slot roles (5/10/15/20) and link them to the bot")
+@app_commands.default_permissions(manage_guild=True)
+@app_commands.guild_only()
+async def setup_command(interaction: discord.Interaction):
+    if not client.is_owner(interaction.user.id):
+        await interaction.response.send_message(
+            "Only the bot owner can use this. (The owner is the Discord user ID in the "
+            "ALERT_USER_ID setting.)", ephemeral=True)
+        return
+    guild = interaction.guild
+    me = guild.me if guild else None
+    if me is None or not me.guild_permissions.manage_roles:
+        await interaction.response.send_message(
+            "I need the **Manage Roles** permission to create the roles. Give the bot that "
+            "permission (Server Settings > Roles), then run /setup again.", ephemeral=True)
+        return
+    await interaction.response.defer(ephemeral=True)
+    lines = []
+    for var, slots in SLOT_ROLE_VARS:
+        role, status = None, "found"
+        # 1) a role this command already made (or linked) for this tier
+        for rid, saved_slots in list(SAVED_SLOT_ROLES.items()):
+            if saved_slots == slots and guild.get_role(rid):
+                role = guild.get_role(rid)
+                break
+        # 2) a role in this server that is already called "5 Slots", "10 Slots", ...
+        if role is None:
+            wanted = str(slots) + " slots"
+            role = next((r for r in guild.roles if r.name.strip().lower() == wanted), None)
+        # 3) otherwise make it
+        if role is None:
+            try:
+                role = await guild.create_role(name=str(slots) + " Slots", mentionable=False,
+                                               reason="Siege tracker slot role (/setup)")
+                status = "created"
+            except discord.HTTPException:
+                lines.append("❌ " + str(slots) + " slots: I could not create the role.")
+                continue
+        SAVED_SLOT_ROLES[role.id] = slots
+        lines.append("✅ " + role.mention + " = " + str(slots) + " slots (" + status + ")")
+    client.save()
+    try:
+        if await client.refresh_limits():
+            await client.render_all()
+        client.wake.set()
+    except Exception as e:
+        print(sp.stamp() + "  Slot limit refresh after /setup failed (" + type(e).__name__ + ").")
+    text = ("**Slot roles are set up and linked.**\n" + "\n".join(lines)
+            + "\n\nGive these roles to your members to set their slots. Anyone without one gets "
+            + str(default_slots()) + " slots. Slot limits are now ON.")
+    await interaction.followup.send(text[:1900], ephemeral=True)
 
 
 class TicketModal(discord.ui.Modal, title="Paste a fresh Ubisoft ticket"):
