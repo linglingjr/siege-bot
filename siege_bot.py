@@ -14,6 +14,8 @@ SLOT LIMITS (optional): each channel belongs to the person who first used /track
                         5 / 10 / 15 / 20 slots. If a person has several, the highest wins.
                         If none of these are set, there are no limits at all.
     DEFAULT_SLOTS       slots for an owner with none of those roles (default 5)
+    SLOT_BYPASS_ROLE    optional: the "Slot Bypass" role ID (default: the one in the code). Anyone
+                        with it has NO slot limit (up to the 25-per-channel board maximum).
     UPGRADE_CONTACT_ID  Discord user ID shown in "message ... to upgrade" (default: the one in the code)
 When a channel owner's limit drops (role removed, subscription ends), the OLDEST added players stay
 active up to the limit and the rest become LOCKED: greyed out on the board, not checked with
@@ -177,8 +179,20 @@ def default_slots():
         return 5
 
 
+BYPASS_ROLE_DEFAULT = "1571677411232194641"    # the "Slot Bypass" role: no slot limit at all
+
+
+def bypass_role_id():
+    """The Slot Bypass role ID (change it with SLOT_BYPASS_ROLE if the role is ever replaced)."""
+    value = os.environ.get("SLOT_BYPASS_ROLE", "").strip()
+    return int(value) if value.isdigit() else int(BYPASS_ROLE_DEFAULT)
+
+
 def limit_from_roles(role_ids):
-    """The slots for a set of role IDs: the highest matching slot role, else DEFAULT_SLOTS."""
+    """The slots for a set of role IDs: None (no limit) with the Slot Bypass role, else the
+    highest matching slot role, else DEFAULT_SLOTS."""
+    if bypass_role_id() in role_ids:
+        return None
     best = [slots for role, slots in slot_role_map().items() if role in role_ids]
     return max(best) if best else default_slots()
 
@@ -1955,11 +1969,12 @@ async def setslotlimit(interaction: discord.Interaction, role: discord.Role,
         await interaction.response.send_message("Only the bot owner can use this.", ephemeral=True)
         return
     roles = slot_role_map()
+    bypass = role.id == bypass_role_id()
     slots = roles.get(role.id)
-    if slots is None:
+    if slots is None and not bypass:
         await interaction.response.send_message(
             "That is not one of the slot roles. Run **/setup** first, then pick the **5 / 10 / "
-            "15 / 20 Slots** role.", ephemeral=True)
+            "15 / 20 Slots** role (or the Slot Bypass role).", ephemeral=True)
         return
     target = channel or interaction.channel
     board = client.boards.get(target.id) if target else None
@@ -1972,7 +1987,8 @@ async def setslotlimit(interaction: discord.Interaction, role: discord.Role,
     # Give them exactly this slot role (remove their other slot roles, or the highest would win).
     role_ok = True
     try:
-        others = [r for r in user.roles if r.id in roles and r.id != role.id]
+        others = [r for r in user.roles
+                  if (r.id in roles or r.id == bypass_role_id()) and r.id != role.id]
         if others:
             await user.remove_roles(*others, reason="Slot role changed with /setslotlimit")
         if role not in user.roles:
@@ -1983,7 +1999,7 @@ async def setslotlimit(interaction: discord.Interaction, role: discord.Role,
     board.owner_id = user.id
     client.save()
     if role_ok:
-        board.limit = slots
+        board.limit = None if bypass else slots
     else:
         board.limit = limit_from_roles({r.id for r in user.roles})
     await client.render_board(board, stopped=client.stopped_text())
@@ -1993,7 +2009,8 @@ async def setslotlimit(interaction: discord.Interaction, role: discord.Role,
     locked = len(board.locked_pids())
     text = (user.display_name + " now owns <#" + str(target.id) + ">.\n")
     if role_ok:
-        text += "They have " + role.mention + ": **" + str(slots) + " slots**."
+        text += ("They have " + role.mention + ": **"
+                 + ("no slot limit" if bypass else str(slots) + " slots") + "**.")
     else:
         text += ("⚠️ I could not change their roles. The bot needs **Manage Roles** and its "
                  "own role must sit ABOVE the slot roles (drag it up in Server Settings > Roles). "
