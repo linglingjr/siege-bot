@@ -42,6 +42,9 @@ Type these in the channel you want to use:
                              is left in this channel)
     /tracking             -> lists what is tracked in THIS channel, and how many slots are used
     /setowner user        -> OWNER ONLY: sets which member this channel belongs to (slot limits)
+    /setslotlimit role user [channel] -> OWNER ONLY: sets who a channel belongs to AND gives them
+                             that slot role, so old channels get locked at once
+    /setup                -> OWNER ONLY: creates the 5/10/15/20 Slots roles and links them
     /ticket               -> OWNER ONLY (needs ALERT_USER_ID): opens a box where you paste a fresh
                              ticket from your browser. The bot saves it to ticket.txt and resumes
                              at once, with no redeploy. Nothing is posted in the channel.
@@ -799,7 +802,9 @@ class SiegeBot(discord.Client):
             if guild is None:
                 return board.limit
             try:
-                member = guild.get_member(board.owner_id) or await guild.fetch_member(board.owner_id)
+                # Always ask Discord (not the cache): without the members intent a cached
+                # member's roles can be out of date, and a lost role must lower the limit.
+                member = await guild.fetch_member(board.owner_id)
             except discord.NotFound:
                 return 0        # the owner left the server: every slot is locked
             except discord.HTTPException:
@@ -1935,6 +1940,67 @@ async def setowner(interaction: discord.Interaction, user: discord.Member):
         info = " Their limit is " + str(board.limit) + " slots."
     await interaction.followup.send(user.display_name + " now owns this channel." + info,
                                     ephemeral=True)
+
+
+@client.tree.command(name="setslotlimit",
+                     description="Owner only: set who a channel belongs to and give them a slot role")
+@app_commands.describe(role="The slot role to give them (5 / 10 / 15 / 20 Slots)",
+                       user="The person this channel belongs to",
+                       channel="The channel (leave blank for this one)")
+@app_commands.default_permissions(manage_guild=True)
+@app_commands.guild_only()
+async def setslotlimit(interaction: discord.Interaction, role: discord.Role,
+                       user: discord.Member, channel: Optional[discord.TextChannel] = None):
+    if not client.is_owner(interaction.user.id):
+        await interaction.response.send_message("Only the bot owner can use this.", ephemeral=True)
+        return
+    roles = slot_role_map()
+    slots = roles.get(role.id)
+    if slots is None:
+        await interaction.response.send_message(
+            "That is not one of the slot roles. Run **/setup** first, then pick the **5 / 10 / "
+            "15 / 20 Slots** role.", ephemeral=True)
+        return
+    target = channel or interaction.channel
+    board = client.boards.get(target.id) if target else None
+    if board is None:
+        await interaction.response.send_message(
+            "Nothing is tracked in that channel yet, so there is nothing to limit.", ephemeral=True)
+        return
+    await interaction.response.defer(ephemeral=True)
+
+    # Give them exactly this slot role (remove their other slot roles, or the highest would win).
+    role_ok = True
+    try:
+        others = [r for r in user.roles if r.id in roles and r.id != role.id]
+        if others:
+            await user.remove_roles(*others, reason="Slot role changed with /setslotlimit")
+        if role not in user.roles:
+            await user.add_roles(role, reason="Slot role set with /setslotlimit")
+    except discord.HTTPException:
+        role_ok = False
+
+    board.owner_id = user.id
+    client.save()
+    if role_ok:
+        board.limit = slots
+    else:
+        board.limit = limit_from_roles({r.id for r in user.roles})
+    await client.render_board(board, stopped=client.stopped_text())
+    client.wake.set()
+
+    total = len(board.players)
+    locked = len(board.locked_pids())
+    text = (user.display_name + " now owns <#" + str(target.id) + ">.\n")
+    if role_ok:
+        text += "They have " + role.mention + ": **" + str(slots) + " slots**."
+    else:
+        text += ("⚠️ I could not change their roles. The bot needs **Manage Roles** and its "
+                 "own role must sit ABOVE the slot roles (drag it up in Server Settings > Roles). "
+                 "Their limit is " + str(board.limit) + " for now, but it may go back to their "
+                 "real roles at the next check.")
+    text += "\n" + str(total) + " tracked, " + str(locked) + " locked."
+    await interaction.followup.send(text[:1900], ephemeral=True)
 
 
 @client.tree.command(name="setup",
