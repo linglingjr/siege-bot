@@ -21,7 +21,8 @@ When a channel owner's limit drops (role removed, subscription ends), the OLDEST
 active up to the limit and the rest become LOCKED: greyed out on the board, not checked with
 Ubisoft, not pinged. They stay saved and come back by themselves when the limit goes up again.
 The bot re-checks owners' roles every 5 minutes. The bot owner (ALERT_USER_ID) is never limited.
-/setowner (bot owner only) sets who owns a channel, for channels made before this feature.
+/setslotlimit (bot owner only) sets who owns a channel and gives them a slot role, including for
+channels made before this feature.
 
 NAME UPDATES: the bot rechecks each tracked player's Ubisoft name in the background (one player
 every 30 seconds, rotating) and updates the boards when somebody changes their name. Names you
@@ -43,10 +44,13 @@ Type these in the channel you want to use:
     /untrack player       -> stops tracking in THIS channel (the message is deleted when nobody
                              is left in this channel)
     /tracking             -> lists what is tracked in THIS channel, and how many slots are used
-    /setowner user        -> OWNER ONLY: sets which member this channel belongs to (slot limits)
+    /help                 -> shows the person their slots (from their roles) and the commands
+                             they can use. Owner-only commands are only shown to the owner.
     /setslotlimit role user [channel] -> OWNER ONLY: sets who a channel belongs to AND gives them
                              that slot role, so old channels get locked at once
     /setup                -> OWNER ONLY: creates the 5/10/15/20 Slots roles and links them
+    /slotrefresh          -> OWNER ONLY: deletes every message of THIS channel's board and posts
+                             it again, fresh and up to date (use it if a message got deleted)
     /ticket               -> OWNER ONLY (needs ALERT_USER_ID): opens a box where you paste a fresh
                              ticket from your browser. The bot saves it to ticket.txt and resumes
                              at once, with no redeploy. Nothing is posted in the channel.
@@ -1930,30 +1934,78 @@ async def tracking(interaction: discord.Interaction):
     await interaction.followup.send(text[:1900], ephemeral=True)
 
 
-@client.tree.command(name="setowner",
-                     description="Owner only: set which member this channel belongs to (slot limit)")
-@app_commands.describe(user="The member whose roles decide this channel's slot limit")
+@client.tree.command(name="slotrefresh",
+                     description="Owner only: delete and re-post this channel's status board")
 @app_commands.default_permissions(manage_guild=True)
 @app_commands.guild_only()
-async def setowner(interaction: discord.Interaction, user: discord.Member):
+async def slotrefresh(interaction: discord.Interaction):
     if not client.is_owner(interaction.user.id):
         await interaction.response.send_message("Only the bot owner can use this.", ephemeral=True)
         return
     board = client.boards.get(interaction.channel_id)
     if board is None:
-        await interaction.response.send_message(
-            "Nothing is tracked in this channel yet. Use /track here first.", ephemeral=True)
+        await interaction.response.send_message("Nothing is tracked in this channel.",
+                                                ephemeral=True)
         return
     await interaction.response.defer(ephemeral=True)
-    board.owner_id = user.id
-    client.save()
-    await client.sync_board_limit(board, user)
-    if board.limit is None:
-        info = " They have no slot limit."
-    else:
-        info = " Their limit is " + str(board.limit) + " slots."
-    await interaction.followup.send(user.display_name + " now owns this channel." + info,
+    try:
+        channel = client.get_channel(board.channel_id) or await client.fetch_channel(board.channel_id)
+    except discord.HTTPException:
+        await interaction.followup.send("I could not reach this channel.", ephemeral=True)
+        return
+    board.limit = await client.limit_for_owner(board)     # re-check locked / unlocked players
+    await client.delete_board_messages(channel, board)    # remove every remaining message
+    await client.render_board(board, stopped=client.stopped_text(), force=True)  # post fresh
+    client.wake.set()
+    await interaction.followup.send("Refreshed. The board was deleted and posted again.",
                                     ephemeral=True)
+
+
+@client.tree.command(name="help", description="See your slots and the commands you can use")
+@app_commands.guild_only()
+async def help_command(interaction: discord.Interaction):
+    user = interaction.user
+    is_owner = client.is_owner(user.id)
+    lines = []
+
+    # ---- slots, based on the roles of the person who typed /help ----
+    if is_owner:
+        lines.append("You are the bot owner, so you have **no slot limit** "
+                     "(the board maximum is " + str(MAX_PLAYERS) + " players per channel).")
+    elif not limits_enabled():
+        lines.append("There are no slot limits right now. Each channel can track up to "
+                     + str(MAX_PLAYERS) + " players.")
+    else:
+        limit = limit_from_roles({r.id for r in getattr(user, "roles", [])})
+        if limit is None:
+            lines.append("You have **no slot limit** (the board maximum is "
+                         + str(MAX_PLAYERS) + " players per channel).")
+        else:
+            lines.append("You have **" + str(limit) + " slots**, which means you can only have "
+                         + str(limit) + " people tracked in a channel you own. "
+                         "If you need more, " + upgrade_text())
+
+    # ---- commands everyone can use ----
+    lines.append("")
+    lines.append("**Commands**")
+    lines.append("**/track** `player` `[name]`: start tracking a player (Ubisoft username or profile ID) in this channel.")
+    lines.append("**/untrack** `player`: stop tracking a player here and free up a slot.")
+    lines.append("**/tracking**: list who is tracked in this channel and how many slots are used.")
+    lines.append("**/help**: show this message.")
+    lines.append("")
+    lines.append("Press a player's \U0001F514 button on the board to get pinged when they get out "
+                 "of a game or start queuing. Press it again to turn it off.")
+
+    # ---- owner-only commands, only shown to the owner ----
+    if is_owner:
+        lines.append("")
+        lines.append("**Owner commands**")
+        lines.append("**/setslotlimit** `role` `user` `[channel]`: set who a channel belongs to and give them a slot role.")
+        lines.append("**/setup**: create the 5/10/15/20 Slots roles and link them.")
+        lines.append("**/ticket**: paste a fresh Ubisoft ticket.")
+        lines.append("**/slotrefresh**: delete and re-post this channel's board.")
+
+    await interaction.response.send_message("\n".join(lines)[:1900], ephemeral=True)
 
 
 @client.tree.command(name="setslotlimit",
