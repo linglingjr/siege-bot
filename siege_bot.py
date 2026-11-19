@@ -417,10 +417,12 @@ def classify(status):
         return "wait"
     if low.startswith("unknown"):
         return "unknown"
+    # Check queue FIRST: queue text can also contain "menu" or "lobby".
+    if any(w in low for w in ("queu", "looking for", "searching", "matchmaking",
+                              "finding", "find match", "in search")):
+        return "queue"
     if low.startswith("in lobby") or "menu" in low:
         return "lobby"
-    if "queu" in low or "looking for" in low or "searching" in low or "matchmaking" in low:
-        return "queue"
     return "match"
 
 
