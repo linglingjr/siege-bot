@@ -727,6 +727,7 @@ class SiegeBot(discord.Client):
         self.matches = {}          # channel id -> list of live shared-match groups
         self.name_cursor = 0       # which player gets the next name check
         self.last_name_check = 0.0
+        self.render_task = None    # background board redraw, so Discord rate limits never stall polling
         # automatic login (only used when UBI_EMAIL and UBI_PASSWORD are set)
         self.email = ""
         self.password = ""
@@ -1334,6 +1335,15 @@ class SiegeBot(discord.Client):
         for board in list(self.boards.values()):
             await self.render_board(board, stopped=stopped, force=force)
 
+    async def render_and_matches(self):
+        """Redraws the boards and the match messages. Runs in the background so Discord's
+        rate limits never hold up the Ubisoft polling."""
+        try:
+            await self.render_all()
+            await self.update_matches()
+        except Exception as e:
+            print(sp.stamp() + "  Board update failed (" + type(e).__name__ + ").")
+
     # ---------- ticket.txt ----------
     def ticket_file_mtime(self):
         try:
@@ -1697,8 +1707,9 @@ class SiegeBot(discord.Client):
                 self.last_name_check = time.time()
                 await self.refresh_one_name()
                 self.last_request = time.time()
-            await self.render_all()
-            await self.update_matches()
+            # Redraw the boards in the background so Discord rate limits cannot stall polling.
+            if not self.render_task or self.render_task.done():
+                self.render_task = asyncio.create_task(self.render_and_matches())
             for pid, kind in pings:
                 for board in list(self.boards.values()):
                     entry = board.players.get(pid)
