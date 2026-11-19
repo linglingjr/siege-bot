@@ -2171,6 +2171,48 @@ async def ticket_command(interaction: discord.Interaction):
     await interaction.response.send_modal(TicketModal())
 
 
+@client.tree.command(name="match", description="Owner only: dump a player's match-state reply")
+@app_commands.describe(player="A tracked player's name, or a profile ID")
+@app_commands.autocomplete(player=tracked_name_choices)
+@app_commands.default_permissions(manage_guild=True)
+@app_commands.guild_only()
+async def match(interaction: discord.Interaction, player: str):
+    if not client.is_owner(interaction.user.id):
+        await interaction.response.send_message("Only the bot owner can use this.", ephemeral=True)
+        return
+    if client.waiting_for_ticket or client.ubi is None:
+        await interaction.response.send_message("No working ticket right now.", ephemeral=True)
+        return
+    pid = find_tracked(client.boards.get(interaction.channel_id), player)
+    if not pid:
+        try:
+            pid = str(uuid.UUID(player.strip()))
+        except ValueError:
+            await interaction.response.send_message(
+                "That's not a tracked name or a profile ID.", ephemeral=True)
+            return
+    await interaction.response.defer(ephemeral=True)
+    auth, session_id, app_id = client.ubi
+    try:
+        payload = await asyncio.to_thread(sp.fetch_match_state, pid, auth, session_id, app_id)
+    except sp.AuthError:
+        await interaction.followup.send(
+            "Ubisoft refused this route (401/403).", ephemeral=True)
+        return
+    except sp.RetryLater:
+        await interaction.followup.send("Ubisoft is busy right now. Try again shortly.",
+                                        ephemeral=True)
+        return
+    except RuntimeError as e:
+        await interaction.followup.send("Unexpected reply from Ubisoft: " + str(e)[:200],
+                                        ephemeral=True)
+        return
+    data = json.dumps(payload, indent=2).encode("utf-8")
+    await interaction.followup.send(
+        "Raw match-state reply attached.",
+        file=discord.File(io.BytesIO(data), filename="match_state.json"), ephemeral=True)
+
+
 def main():
     token = os.environ.get("DISCORD_BOT_TOKEN", "").strip()
     if not token:
