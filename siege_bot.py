@@ -2207,10 +2207,45 @@ async def match(interaction: discord.Interaction, player: str):
         await interaction.followup.send("Unexpected reply from Ubisoft: " + str(e)[:200],
                                         ephemeral=True)
         return
-    data = json.dumps(payload, indent=2).encode("utf-8")
+        data = json.dumps(payload, indent=2).encode("utf-8")
     await interaction.followup.send(
         "Raw match-state reply attached.",
         file=discord.File(io.BytesIO(data), filename="match_state.json"), ephemeral=True)
+
+
+REAL_HASH = "593293f31c7d1727307d7930d05b681dfa46fd2ba14da9cddc8611646219fe01"
+
+
+@client.tree.command(name="rawpresence", description="Owner only: dump the full presence reply")
+@app_commands.describe(player="A tracked player's name, or a profile ID")
+@app_commands.autocomplete(player=tracked_name_choices)
+@app_commands.default_permissions(manage_guild=True)
+@app_commands.guild_only()
+async def rawpresence(interaction: discord.Interaction, player: str):
+    if not client.is_owner(interaction.user.id):
+        await interaction.response.send_message("Only the bot owner can use this.", ephemeral=True)
+        return
+    if client.waiting_for_ticket or client.ubi is None:
+        await interaction.response.send_message("No working ticket right now.", ephemeral=True)
+        return
+    pid = find_tracked(client.boards.get(interaction.channel_id), player)
+    if not pid:
+        try:
+            pid = str(uuid.UUID(player.strip()))
+        except ValueError:
+            await interaction.response.send_message("Not a tracked name or profile ID.", ephemeral=True)
+            return
+    await interaction.response.defer(ephemeral=True)
+    auth, session_id, app_id = client.ubi
+    try:
+        payload = await asyncio.to_thread(sp.fetch, pid, auth, session_id, app_id, REAL_HASH)
+    except (sp.AuthError, sp.RetryLater, RuntimeError) as e:
+        await interaction.followup.send("Request failed: " + type(e).__name__, ephemeral=True)
+        return
+    data = json.dumps(payload, indent=2).encode("utf-8")
+    await interaction.followup.send(
+        "Full reply attached.",
+        file=discord.File(io.BytesIO(data), filename="presence_full.json"), ephemeral=True)
 
 
 def main():
