@@ -149,6 +149,32 @@ def ubi_login(email, password, app_id):
     return "Ubi_v1 t=" + str(ticket), str(session_id)
 
 
+MAIN_AUTH_APP_ID = "4391c956-8943-48eb-8859-07b0778f47b9"
+
+
+def exchange_ticket(auth, session_id, target_app_id):
+    """Swaps the ticket for one valid for another app ID. Returns (auth, session_id) or None."""
+    headers = {
+        "Authorization": auth,
+        "Ubi-AppId": target_app_id,
+        "Ubi-SessionId": session_id,
+        "Ubi-RequestedPlatformType": "uplay",
+        "Ubi-LocaleCode": "en-US",
+        "User-Agent": "Mozilla/5.0",
+        "Content-Type": "application/json",
+    }
+    try:
+        r = requests.post(sp.SESSIONS_URL, json={}, headers=sp.clean(headers), timeout=20)
+        if r.status_code != 200:
+            return None
+        data = r.json()
+    except (requests.RequestException, ValueError):
+        return None
+    if not isinstance(data, dict) or not data.get("ticket") or not data.get("sessionId"):
+        return None
+    return "Ubi_v1 t=" + str(data["ticket"]), str(data["sessionId"])
+
+
 def lookup_profile_by_name(name, auth, session_id, app_id):
     """UNTESTED: looks up a Ubisoft username and returns (profile_id, exact_name), or None.
 
@@ -1057,6 +1083,10 @@ async def track(interaction: discord.Interaction, player: str, name: Optional[st
                 "I need a Ubisoft username or a profile ID, and a working ticket.", ephemeral=True)
             return
         auth, session_id, app_id = client.ubi
+        swapped = await asyncio.to_thread(exchange_ticket, auth, session_id, MAIN_AUTH_APP_ID)
+        if swapped:
+            auth, session_id = swapped
+            app_id = MAIN_AUTH_APP_ID
         try:
             found = await asyncio.to_thread(lookup_profile_by_name, text, auth, session_id, app_id)
         except sp.AuthError:
