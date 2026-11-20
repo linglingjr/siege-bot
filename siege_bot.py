@@ -101,16 +101,19 @@ FOLDER = os.path.dirname(os.path.abspath(__file__))
 DATA_DIR = os.environ.get("DATA_DIR", "").strip() or FOLDER
 DATA_FILE = os.path.join(DATA_DIR, "tracked.json")
 TICKET_FILE = os.path.join(DATA_DIR, "ticket.txt")
+REMEMBER_FILE = os.path.join(DATA_DIR, "remember.txt")  # the long-lived "remember me" ticket
 SEED_FILE = os.path.join(DATA_DIR, "ticket_seed.txt")  # fingerprint (not the ticket) of the last UBI_AUTHORIZATION used
 TICKET_CHECK_GAP = 10  # seconds between checks of ticket.txt while waiting for a fresh one
 
 NAME_LOOKUP_URL = "https://public-ubiservices.ubi.com/v3/profiles"
 
+RENEW_EVERY = 5400        # seconds; renew the ticket before it runs out (every 90 minutes)
 RELOGIN_GAP = 600         # seconds; the bot never starts a login more often than this
 NETWORK_RETRY_GAP = 60    # after a login that failed only for network/Ubisoft-busy reasons
 MAX_LOGIN_FAILURES = 3    # failed logins in a row, then automatic login is switched off
 EARLY_REFUSAL = 300       # a ticket from a login that is refused within this many seconds counts as a failed login
 
+TICKET_REMIND_AFTER = 9000   # seconds (2.5 hours) before the "ticket may run out" ping
 STATS_REFRESH = 600       # seconds between K/D and W/L lookups (they change slowly)
 STATS_CHUNK = 10          # players per rank request (the route accepts a comma-separated batch)
 STATS_BACKOFF = 3600      # after Ubisoft refuses the rank route, wait this long before asking again
@@ -320,10 +323,11 @@ class LoginProblem(Exception):
     ticket (wrong password, captcha, 2-step verification...); refused=False means a temporary
     problem such as no connection or a Ubisoft error. The message never contains the password."""
 
-    def __init__(self, message, refused=True):
+    def __init__(self, message, refused=True, blocked=False):
         super().__init__(message)
         self.message = message
         self.refused = refused
+        self.blocked = blocked   # True: Ubisoft's bot filter answered (HTML / 403). Never retried.
 
 
 def ubi_login(email, password, app_id):
@@ -347,6 +351,10 @@ def ubi_login(email, password, app_id):
         raise LoginProblem("Could not reach Ubisoft to log in.", refused=False)
     if r.status_code == 429 or r.status_code >= 500:
         raise LoginProblem("Ubisoft is busy (HTTP " + str(r.status_code) + ").", refused=False)
+    if r.status_code == 403 and "json" not in r.headers.get("Content-Type", "").lower():
+        raise LoginProblem("Ubisoft's bot filter blocks automatic login from a server (HTTP 403, "
+                           "an HTML page). The bot will not try again. Use /ticket instead.",
+                           blocked=True)
     if r.status_code != 200:
         raise LoginProblem("Ubisoft did not accept the login (HTTP " + str(r.status_code) + ")."
                            + sp.reply_hint(r) + " Check UBI_EMAIL, UBI_PASSWORD and UBI_APP_ID.")
@@ -366,6 +374,66 @@ def ubi_login(email, password, app_id):
     if not session_id:
         raise LoginProblem("Ubisoft did not return a session ID.")
     return "Ubi_v1 t=" + str(ticket), str(session_id)
+
+
+# ---------- remember-me ticket (UNTESTED; the same idea as in your other bot) ----------
+def read_remember():
+    """Reads remember.txt. Returns "" when it is missing or empty. Never prints it."""
+    try:
+        with open(REMEMBER_FILE, "r", encoding="utf-8") as f:
+            return f.read().strip()
+    except OSError:
+        return ""
+
+
+def save_remember(value):
+    """Saves the remember-me ticket to remember.txt (replacing the old one)."""
+    try:
+        os.makedirs(DATA_DIR, exist_ok=True)
+        temp = REMEMBER_FILE + ".new"
+        with open(temp, "w", encoding="utf-8") as f:
+            f.write(value)
+        os.replace(temp, REMEMBER_FILE)
+    except OSError:
+        print(sp.stamp() + "  Could not save remember.txt (check DATA_DIR).")
+
+
+def ubi_renew(remember, app_id):
+    """UNTESTED: swaps a remember-me ticket for a fresh ticket, without a password.
+
+    Returns (authorization header value, session id, new remember-me ticket). The "rm_v1 t="
+    header and the "rememberMeTicket" field come from community knowledge, not from a page I
+    could check. One plain request; if Ubisoft's filter answers (403 / an HTML page) it raises
+    LoginProblem(blocked=True) and the bot never tries again. Runs in a worker thread."""
+    headers = {
+        "Authorization": "rm_v1 t=" + remember,
+        "Ubi-AppId": app_id,
+        "Ubi-RequestedPlatformType": "uplay",
+        "Ubi-LocaleCode": "en-US",
+        "User-Agent": "Mozilla/5.0",
+        "Content-Type": "application/json",
+    }
+    try:
+        r = requests.post(sp.SESSIONS_URL, json={"rememberMe": True},
+                          headers=sp.clean(headers), timeout=20)
+    except requests.RequestException:
+        raise LoginProblem("Could not reach Ubisoft to renew the ticket.", refused=False)
+    if r.status_code == 429 or r.status_code >= 500:
+        raise LoginProblem("Ubisoft is busy (HTTP " + str(r.status_code) + ").", refused=False)
+    if r.status_code == 403 and "json" not in r.headers.get("Content-Type", "").lower():
+        raise LoginProblem("Ubisoft's filter blocked the ticket renewal (HTTP 403, an HTML page). "
+                           "The bot will not try again. Use /ticket instead.", blocked=True)
+    if r.status_code != 200:
+        raise LoginProblem("Ubisoft refused the remember-me ticket (HTTP "
+                           + str(r.status_code) + ")." + sp.reply_hint(r))
+    try:
+        data = r.json()
+    except ValueError:
+        raise LoginProblem("Ubisoft sent a renewal reply the bot could not read.", refused=False)
+    if not isinstance(data, dict) or not data.get("ticket") or not data.get("sessionId"):
+        raise LoginProblem("Ubisoft's renewal reply had no ticket.")
+    return ("Ubi_v1 t=" + str(data["ticket"]), str(data["sessionId"]),
+            str(data.get("rememberMeTicket") or remember))
 
 
 def lookup_profile_by_name(name, auth, session_id, app_id):
@@ -728,9 +796,13 @@ class SiegeBot(discord.Client):
         self.email = ""
         self.password = ""
         self.last_login = 0.0      # when the last login attempt started
+        self.remember = read_remember()   # long-lived remember-me ticket (remember.txt)
+        self.renew_seen = None     # the ticket the renewal clock is counting for
+        self.renew_base = time.time()
         self.login_ok_at = 0.0     # when the current ticket came from a login (0 = it did not)
         self.login_failures = 0    # failed logins in a row
         self.login_disabled = False
+        self.remember = read_remember()   # long-lived remember-me ticket (remember.txt)
         self.login_error = ""
 
     # ---------- shared player info ----------
@@ -861,6 +933,7 @@ class SiegeBot(discord.Client):
         self.load()
         asyncio.create_task(self.poll_loop())
         asyncio.create_task(self.stats_loop())
+        asyncio.create_task(self.reminder_loop())
 
     async def sync_commands(self, guild):
         self.tree.copy_global_to(guild=guild)
@@ -1079,8 +1152,8 @@ class SiegeBot(discord.Client):
         mentions = (discord.AllowedMentions(users=[discord.Object(id=int(user_id))])
                     if user_id.isdigit() else discord.AllowedMentions.none())
         if self.can_auto_login():
-            tail = (" Tracking is paused; the bot will try the automatic login again by itself. "
-                    "If it keeps failing, check UBI_EMAIL / UBI_PASSWORD.")
+            tail = (" Tracking is paused; the bot will try the automatic renewal again by itself. "
+                    "You can also paste a fresh ticket with **/ticket**.")
         else:
             if user_id.isdigit():
                 tail = (" Tracking is paused until you put in a new one: use the **/ticket** "
@@ -1116,7 +1189,7 @@ class SiegeBot(discord.Client):
         return bool(self.email and self.password)
 
     def can_auto_login(self):
-        return self.has_credentials() and not self.login_disabled
+        return (self.has_credentials() or bool(self.remember)) and not self.login_disabled
 
     def login_app_id(self):
         """UBI_APP_ID, else the app ID inside the current ticket, else the Siege PC app ID."""
@@ -1133,20 +1206,47 @@ class SiegeBot(discord.Client):
                   "then restart the bot (or paste a ticket into ticket.txt).")
 
     async def auto_login(self):
-        """Logs in with email + password. Returns True if self.ubi now holds a fresh ticket.
-        Never starts a login less than RELOGIN_GAP seconds after the previous one."""
+        """Gets a fresh ticket: first with the remember-me ticket (if there is one), then with
+        email + password. Returns True if self.ubi now holds a fresh ticket.
+        Never starts a login less than RELOGIN_GAP seconds after the previous one.
+        If Ubisoft's filter answers (403 / HTML), everything automatic is switched off for good."""
         if not self.can_auto_login():
             return False
         if time.time() - self.last_login < RELOGIN_GAP:
             return False
         self.last_login = time.time()
         app_id = self.login_app_id()
-        try:
-            auth, session_id = await asyncio.to_thread(ubi_login, self.email, self.password, app_id)
-        except LoginProblem as e:
+        auth = session_id = None
+        problem = None
+        if self.remember:
+            try:
+                auth, session_id, rm = await asyncio.to_thread(ubi_renew, self.remember, app_id)
+                if rm and rm != self.remember:
+                    self.remember = rm
+                    save_remember(rm)
+                print(sp.stamp() + "  Renewed the ticket with the remember-me ticket.")
+            except LoginProblem as e:
+                problem = e
+                auth = session_id = None
+                print(sp.stamp() + "  Remember-me renewal failed: " + e.message)
+        if auth is None and self.has_credentials() and not (problem and problem.blocked):
+            try:
+                auth, session_id, rm = await asyncio.to_thread(
+                    ubi_login, self.email, self.password, app_id)
+                problem = None
+                if rm:
+                    self.remember = rm
+                    save_remember(rm)
+            except LoginProblem as e:
+                problem = e
+        if auth is None:
+            e = problem or LoginProblem("No login method available.")
             print(sp.stamp() + "  Automatic login failed: " + e.message)
             self.login_error = e.message
-            if e.refused:
+            if e.blocked:
+                self.login_disabled = True   # the filter will not change its mind: stop for good
+                print(sp.stamp() + "  Automatic renewal switched off (blocked by Ubisoft's filter).")
+            elif e.refused:
                 self.register_login_failure(e.message)
             else:
                 # Only a network/Ubisoft-busy problem: try again sooner, and do not count it.
@@ -1155,7 +1255,9 @@ class SiegeBot(discord.Client):
         self.ubi = (auth, session_id, app_id)
         self.login_ok_at = time.time()
         self.login_error = ""
-        print(sp.stamp() + "  Logged in automatically (got a fresh ticket).")
+        self.login_failures = 0
+        self.reset_stats_credentials()
+        print(sp.stamp() + "  Got a fresh ticket automatically.")
         return True
 
     def refusal_reason(self):
@@ -1166,6 +1268,8 @@ class SiegeBot(discord.Client):
             text += " Automatic login problem: " + self.login_error
         elif self.has_credentials() and self.login_disabled:
             text += " Automatic login is switched off."
+        if self.has_credentials() and self.login_disabled and self.login_error:
+            text += " Automatic login problem: " + self.login_error
         return text
 
     # ---------- the Ubisoft polling ----------
@@ -1376,6 +1480,37 @@ class SiegeBot(discord.Client):
                 pass
             self.stats_wake.clear()
 
+    async def reminder_loop(self):
+        """Pings the owner once per ticket, about 2.5 hours after the bot first saw it (tickets
+        last roughly 3 hours; this is a guess from a blog, not a documented number). Only a
+        reminder: nothing is renewed automatically."""
+        await self.wait_until_ready()
+        seen, since, warned = None, time.time(), False
+        while True:
+            await asyncio.sleep(60)
+            current = self.ubi[0] if self.ubi else None
+            if current != seen:
+                seen, since, warned = current, time.time(), False
+                continue
+            if (warned or current is None or self.waiting_for_ticket or not self.boards
+                    or self.can_auto_login()):
+                continue
+            if time.time() - since < TICKET_REMIND_AFTER:
+                continue
+            warned = True
+            owner = os.environ.get("ALERT_USER_ID", "").strip()
+            if not owner.isdigit():
+                continue
+            try:
+                first = next(iter(self.boards.values()))
+                channel = self.get_channel(first.channel_id) or await self.fetch_channel(first.channel_id)
+                await channel.send("<@" + owner + "> \u23F0 The ticket is about 2.5 hours old and may "
+                                   "run out soon. Paste a fresh one with **/ticket**.",
+                                   allowed_mentions=discord.AllowedMentions(
+                                       users=[discord.Object(id=int(owner))]))
+            except discord.HTTPException:
+                pass
+
     async def poll_loop(self):
         await self.wait_until_ready()
         wait_next = 1
@@ -1420,6 +1555,15 @@ class SiegeBot(discord.Client):
             ids = self.all_pids()      # the boards may have changed while waiting
             if not ids:
                 continue
+            # Renew the ticket before it expires. The clock starts when the bot first sees a ticket
+            # (a pasted one counts as new), so a fresh paste is not renewed straight away.
+            if self.ubi and self.ubi[0] != self.renew_seen:
+                self.renew_seen, self.renew_base = self.ubi[0], time.time()
+            if (self.can_auto_login() and self.ubi
+                    and time.time() - max(self.renew_base, self.last_login) > RENEW_EVERY):
+                await self.auto_login()
+                if not self.ubi:
+                    continue
             auth, session_id, app_id = self.ubi
             try:
                 payload = await asyncio.to_thread(sp.fetch_query, ids, auth, session_id, app_id,
@@ -1782,6 +1926,10 @@ def main():
     if bool(client.email) != bool(client.password):
         print(sp.stamp() + "  Only one of UBI_EMAIL / UBI_PASSWORD is set. Automatic login is off.")
         client.email = client.password = ""
+    # A first remember-me ticket: remember.txt (already read) or the UBI_REMEMBER_TICKET variable.
+    client.remember = client.remember or os.environ.get("UBI_REMEMBER_TICKET", "").strip()
+    if client.remember:
+        print(sp.stamp() + "  A remember-me ticket is available for automatic renewal.")
 
     client.ensure_ticket_file(os.environ.get("UBI_AUTHORIZATION", "").strip())
     client.ticket_mtime = client.ticket_file_mtime()
@@ -1789,9 +1937,10 @@ def main():
     if fresh:
         client.ubi = fresh
         print(sp.stamp() + "  Using the ticket from ticket.txt.")
-        if client.has_credentials():
-            print(sp.stamp() + "  Automatic login is on: it takes over when this ticket expires.")
-    elif client.has_credentials():
+        if client.can_auto_login():
+            print(sp.stamp() + "  Automatic renewal is on: it renews the ticket every 90 minutes "
+                  "and takes over when it expires.")
+    elif client.can_auto_login():
         print(sp.stamp() + "  No ticket in ticket.txt. Automatic login is on: the bot will log in "
               "with UBI_EMAIL / UBI_PASSWORD once it is connected to Discord.")
     else:
