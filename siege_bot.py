@@ -1,27 +1,41 @@
 """Siege presence Discord bot (slash commands), with one status board PER CHANNEL.
 
-Each channel that you /track someone in gets its own ONE message: a dark picture table with each
-player's profile picture, name, state and activity. Under the picture there is one button per
-tracked player ("\U0001F514 Name"). Anyone can press it to be pinged when that player starts
-queuing (press again to turn it off). The ping is posted in that board's channel and deletes
+Each channel that you /track someone in gets its own status message: a dark picture table with each
+player's profile picture, name, state and activity. A message holds up to 5 players; when you
+/track a 6th person, the bot posts a SECOND message (with its own picture) under the first, and
+so on (up to 25 players per channel). Under each picture there is one button per player on it
+("\U0001F514 Name"). Anyone can press it to be pinged when that player gets out of a game
+(or starts queuing) (press again to turn it off). The ping is posted in that board's channel and deletes
 itself after 30 seconds.
+
+SLOT LIMITS (optional): each channel belongs to the person who first used /track in it (the
+"owner"). Their Discord roles decide how many players the channel may track. Set these in Railway:
+    SLOT_ROLE_5, SLOT_ROLE_10, SLOT_ROLE_15, SLOT_ROLE_20   the role IDs (a number each) that give
+                        5 / 10 / 15 / 20 slots. If a person has several, the highest wins.
+                        If none of these are set, there are no limits at all.
+    DEFAULT_SLOTS       slots for an owner with none of those roles (default 5)
+    SLOT_BYPASS_ROLE    optional: the "Slot Bypass" role ID (default: the one in the code). Anyone
+                        with it has NO slot limit (up to the 25-per-channel board maximum).
+    UPGRADE_CONTACT_ID  Discord user ID shown in "message ... to upgrade" (default: the one in the code)
+When a channel owner's limit drops (role removed, subscription ends), the OLDEST added players stay
+active up to the limit and the rest become LOCKED: greyed out on the board, not checked with
+Ubisoft, not pinged. They stay saved and come back by themselves when the limit goes up again.
+The bot re-checks owners' roles every 5 minutes. The bot owner (ALERT_USER_ID) is never limited.
+/setslotlimit (bot owner only) sets who owns a channel and gives them a slot role, including for
+channels made before this feature.
+
+NAME UPDATES: the bot rechecks each tracked player's Ubisoft name in the background (one player
+every 30 seconds, rotating) and updates the boards when somebody changes their name. Names you
+typed yourself with /track ... name:... are never replaced.
+
+MATCH DETECTION: when two or more players on a board seem to be in the same match (same mode,
+rounds within 1 of each other, match starts close together), the bot posts one "Match detected"
+message in that channel, edits it as players join or leave, and deletes it when the match ends.
+Set MATCH_DETECTION=off to turn it off.
 
 Boards are independent: every channel has its own list of players, its own message and its own
 buttons. The same player can be tracked in several channels. The bot still sends only ONE Ubisoft
 presence request per round, for every player on every board combined (each player once).
-
-K/D AND W/L: every STATS_REFRESH seconds (10 minutes) the bot also asks Ubisoft's documented
-ranked-skill route for the current ranked season (all tracked players in one or two requests)
-and shows rank, K/D and win rate (W/L) on each player's row. This is UNTESTED against the real
-service. That route wants a ticket made for Ubisoft's main-auth app (the docs say a ticket made
-for another app gets a 401). If your ticket is for another app, the bot makes ONE documented
-"ticket exchange" request (POST /v3/profiles/sessions with your ticket and the main-auth app ID)
-and uses the result only for the rank route, in memory only. It repeats the exchange when that
-ticket runs out (at most once every 10 minutes, and it switches itself off after 3 refusals in a
-row). If Ubisoft's bot filter answers the exchange (a 403 with a non-JSON reply), the bot stops
-trying until it is restarted. Either way, if the rank route does not work the rows simply show
-no stats (the board footer says why) and presence tracking carries on as normal.
-K/D = kills / deaths and W/L = wins / (wins + losses), both for the current ranked season only.
 
 Type these in the channel you want to use:
     /track player [name]  -> player can be a Ubisoft username OR a profile ID.
@@ -29,7 +43,14 @@ Type these in the channel you want to use:
                              later /track commands in the SAME channel add a person to it
     /untrack player       -> stops tracking in THIS channel (the message is deleted when nobody
                              is left in this channel)
-    /tracking             -> lists what is tracked in THIS channel
+    /tracking             -> lists what is tracked in THIS channel, and how many slots are used
+    /help                 -> shows the person their slots (from their roles) and the commands
+                             they can use. Owner-only commands are only shown to the owner.
+    /setslotlimit role user [channel] -> OWNER ONLY: sets who a channel belongs to AND gives them
+                             that slot role, so old channels get locked at once
+    /setup                -> OWNER ONLY: creates the 5/10/15/20 Slots roles and links them
+    /slotrefresh          -> OWNER ONLY: deletes every message of THIS channel's board and posts
+                             it again, fresh and up to date (use it if a message got deleted)
     /ticket               -> OWNER ONLY (needs ALERT_USER_ID): opens a box where you paste a fresh
                              ticket from your browser. The bot saves it to ticket.txt and resumes
                              at once, with no redeploy. Nothing is posted in the channel.
@@ -50,9 +71,18 @@ cannot enter a 2-step verification code, so turn 2-step verification off for tha
 ticket from a login is kept in memory only, never written to disk. ticket.txt / UBI_AUTHORIZATION
 still work as a manual fallback.
 
+REMEMBER-ME RENEWAL (UNTESTED): every login asks Ubisoft for a long-lived "remember me" ticket
+and saves it to remember.txt (in DATA_DIR). The bot then renews its ticket with that every 90
+minutes (before the normal ticket expires) and again whenever Ubisoft refuses the ticket, and it
+saves the new remember ticket each time. If the remember ticket is refused, the bot falls back
+to the email/password login. You can also seed the first one with UBI_REMEMBER_TICKET (or by
+putting it in remember.txt). The remember ticket is a credential like a password: it is never
+printed and never saved in tracked.json.
+
 Settings come from environment variables set in run_bot.bat:
     UBI_EMAIL           optional: the Ubisoft account email, for automatic login
     UBI_PASSWORD        optional: its password (treat it like the bot token; never share it)
+    UBI_REMEMBER_TICKET optional: a first remember-me ticket (only used if remember.txt is empty)
     UBI_APP_ID          optional: app ID sent when logging in (default: the one inside your
                         ticket, else the Siege PC app ID)
     UBI_AUTHORIZATION   copied into ticket.txt the first time, and again whenever you CHANGE it
@@ -62,7 +92,10 @@ Settings come from environment variables set in run_bot.bat:
     DISCORD_BOT_TOKEN   your bot's token (it is a password; never share it)
     POLL_SECONDS        optional (default 5, never lower than 5)
     UBI_PLATFORM_APP_ID optional (sent as x-platform-appid, same as siege_presence.py)
-    DATA_DIR            optional: folder for ticket.txt and tracked.json (use a Railway volume)
+    DATA_DIR            optional: folder for ticket.txt, remember.txt and tracked.json (use a
+                        Railway volume)
+    DEBUG_PLAYER        optional: comma-separated player names; their raw presence data is
+                        printed to the logs whenever it changes
 
 This file needs siege_presence.py in the same folder. It waits (no repeated retrying) on 401/403
 until ticket.txt is updated. The list of boards and players is saved in tracked.json (no ticket
@@ -75,10 +108,11 @@ import hashlib
 import io
 import json
 import os
+import re
 import sys
 import time
 import uuid
-from datetime import datetime, timezone
+from datetime import datetime
 from typing import Optional
 
 import discord
@@ -88,7 +122,9 @@ from PIL import Image, ImageDraw, ImageFont
 
 import siege_presence as sp
 
-MAX_BUTTONS = 25  # Discord allows at most 25 buttons under one message
+PAGE_SIZE = 5     # players per picture / message (more players go onto a second message)
+MAX_PAGES = 5     # messages per channel
+MAX_PLAYERS = PAGE_SIZE * MAX_PAGES   # 25 per channel (Discord allows 25 buttons per message)
 # UNTESTED guess: Ubisoft's public profile picture address. If it is wrong, Discord simply shows no picture.
 AVATAR_URL = "https://ubisoft-avatars.akamaized.net/{pid}/default_146_146.png"
 NOTIFY_DELETE_AFTER = 30   # seconds before a queue ping deletes itself
@@ -101,203 +137,87 @@ FOLDER = os.path.dirname(os.path.abspath(__file__))
 DATA_DIR = os.environ.get("DATA_DIR", "").strip() or FOLDER
 DATA_FILE = os.path.join(DATA_DIR, "tracked.json")
 TICKET_FILE = os.path.join(DATA_DIR, "ticket.txt")
-REMEMBER_FILE = os.path.join(DATA_DIR, "remember.txt")  # the long-lived "remember me" ticket
 SEED_FILE = os.path.join(DATA_DIR, "ticket_seed.txt")  # fingerprint (not the ticket) of the last UBI_AUTHORIZATION used
+REMEMBER_FILE = os.path.join(DATA_DIR, "remember.txt")  # the long-lived "remember me" ticket
 TICKET_CHECK_GAP = 10  # seconds between checks of ticket.txt while waiting for a fresh one
 
 NAME_LOOKUP_URL = "https://public-ubiservices.ubi.com/v3/profiles"
 
-RENEW_EVERY = 5400        # seconds; renew the ticket before it runs out (every 90 minutes)
 RELOGIN_GAP = 600         # seconds; the bot never starts a login more often than this
 NETWORK_RETRY_GAP = 60    # after a login that failed only for network/Ubisoft-busy reasons
 MAX_LOGIN_FAILURES = 3    # failed logins in a row, then automatic login is switched off
 EARLY_REFUSAL = 300       # a ticket from a login that is refused within this many seconds counts as a failed login
+RENEW_EVERY = 5400        # seconds; renew the ticket proactively (every 90 minutes)
+NAME_CHECK_GAP = 30       # seconds between name checks (one player per check, rotating)
 
-TICKET_REMIND_AFTER = 9000   # seconds (2.5 hours) before the "ticket may run out" ping
-STATS_REFRESH = 600       # seconds between K/D and W/L lookups (they change slowly)
-STATS_CHUNK = 10          # players per rank request (the route accepts a comma-separated batch)
-STATS_BACKOFF = 3600      # after Ubisoft refuses the rank route, wait this long before asking again
+# ---------- slot limits ----------
+LIMIT_CHECK_GAP = 300     # seconds between re-checks of channel owners' roles
+UPGRADE_CONTACT_DEFAULT = "1272769584633610273"   # shown in "message ... to upgrade"
+SLOT_ROLE_VARS = (("SLOT_ROLE_5", 5), ("SLOT_ROLE_10", 10),
+                  ("SLOT_ROLE_15", 15), ("SLOT_ROLE_20", 20))
 
 
-class StatsRefused(Exception):
-    """Ubisoft answered the rank route with a refusal. Never contains the ticket."""
+SAVED_SLOT_ROLES = {}     # role id -> slots, made by /setup and kept in tracked.json
 
 
-def fetch_season_stats(pids, auth, session_id, app_id):
-    """Documented read-only route: current ranked season for up to STATS_CHUNK players at once.
+def slot_role_map():
+    """Role ID -> number of slots, from /setup (saved in tracked.json) plus any SLOT_ROLE_*
+    settings that are filled in (those win if both name the same role)."""
+    mapping = dict(SAVED_SLOT_ROLES)
+    for var, slots in SLOT_ROLE_VARS:
+        value = os.environ.get(var, "").strip()
+        if value.isdigit():
+            mapping[int(value)] = slots
+    return mapping
 
-    UNTESTED against the real service. Returns the parsed reply. Raises StatsRefused on
-    401/403/other non-200 (the caller backs off for an hour) and sp.RetryLater on 429/5xx/network
-    trouble (the caller waits). Runs in a worker thread."""
-    headers = {
-        "Authorization": auth,
-        "Ubi-SessionId": session_id,
-        "Ubi-AppId": app_id,
-        "Ubi-RequestedPlatformType": "uplay",
-        "Ubi-LocaleCode": "en-US",
-        "User-Agent": "Mozilla/5.0",
-        "Content-Type": "application/json",
-    }
-    own_profile = os.environ.get("UBI_OWN_PROFILE_ID", "").strip()
-    if own_profile:
-        headers["ubi-profileid"] = own_profile
-    url = sp.RANK_URL.format(space=sp.SIEGE_PRIMARY_SPACE_ID)
+
+def limits_enabled():
+    """Slot limits are only enforced when at least one SLOT_ROLE_* setting is filled in."""
+    return bool(slot_role_map())
+
+
+def default_slots():
     try:
-        r = requests.get(url, params={"platform_families": "pc", "profile_ids": ",".join(pids)},
-                         headers=sp.clean(headers), timeout=20)
-    except requests.RequestException:
-        raise sp.RetryLater()
-    if r.status_code == 429:
-        try:
-            wait = int(r.headers.get("Retry-After", ""))
-        except ValueError:
-            wait = None
-        raise sp.RetryLater(wait)
-    if r.status_code >= 500:
-        raise sp.RetryLater()
-    if r.status_code != 200:
-        raise StatsRefused("HTTP " + str(r.status_code) + "." + sp.reply_hint(r))
-    try:
-        return r.json()
+        return max(0, int(os.environ.get("DEFAULT_SLOTS", "5")))
     except ValueError:
-        raise sp.RetryLater()
+        return 5
 
 
-MAIN_AUTH_APP_ID = "4391c956-8943-48eb-8859-07b0778f47b9"   # the app the rank route expects
-EXCHANGE_MIN_GAP = 600           # seconds; never exchange more often than this
-MAX_EXCHANGE_FAILURES = 3        # refused exchanges in a row, then exchanging is switched off
-EXCHANGED_DEFAULT_LIFE = 7200    # seconds, used when Ubisoft's reply has no readable expiry time
-EXCHANGE_REFRESH_MARGIN = 600    # get a new exchanged ticket this long before it runs out
+BYPASS_ROLE_DEFAULT = "1571677411232194641"    # the "Slot Bypass" role: no slot limit at all
 
 
-class ExchangeProblem(Exception):
-    """The ticket exchange did not give a ticket. blocked=True means Ubisoft's bot filter (not the
-    ticket) answered, so the bot must stop trying. The message never contains the ticket."""
-
-    def __init__(self, message, blocked=False):
-        super().__init__(message)
-        self.message = message
-        self.blocked = blocked
+def bypass_role_id():
+    """The Slot Bypass role ID (change it with SLOT_BYPASS_ROLE if the role is ever replaced)."""
+    value = os.environ.get("SLOT_BYPASS_ROLE", "").strip()
+    return int(value) if value.isdigit() else int(BYPASS_ROLE_DEFAULT)
 
 
-def parse_expiry(text):
-    """ISO-8601 time from Ubisoft's reply -> unix seconds, or 0.0 if it cannot be read."""
-    try:
-        moment = datetime.fromisoformat(str(text).replace("Z", "+00:00"))
-        if moment.tzinfo is None:
-            moment = moment.replace(tzinfo=timezone.utc)
-        return moment.timestamp()
-    except (ValueError, TypeError):
-        return 0.0
+def limit_from_roles(role_ids):
+    """The slots for a set of role IDs: None (no limit) with the Slot Bypass role, else the
+    highest matching slot role, else DEFAULT_SLOTS."""
+    if bypass_role_id() in role_ids:
+        return None
+    best = [slots for role, slots in slot_role_map().items() if role in role_ids]
+    return max(best) if best else default_slots()
 
 
-def exchange_ticket(auth, session_id, target_app_id):
-    """Swaps the current ticket for one made for another app (the documented "ticket exchange":
-    POST /v3/profiles/sessions with the existing ticket and a different Ubi-AppId).
-
-    UNTESTED against the real service; the docs do not show the exact reply. Returns
-    (auth header value, session id, expiry as unix seconds or 0.0). Raises ExchangeProblem, or
-    sp.RetryLater on 429/5xx/network trouble. Nothing here is ever printed. Runs in a worker thread."""
-    headers = {
-        "Authorization": auth,
-        "Ubi-AppId": target_app_id,
-        "Ubi-SessionId": session_id,
-        "Ubi-RequestedPlatformType": "uplay",
-        "Ubi-LocaleCode": "en-US",
-        "User-Agent": "Mozilla/5.0",
-        "Content-Type": "application/json",
-    }
-    try:
-        r = requests.post(sp.SESSIONS_URL, json={}, headers=sp.clean(headers), timeout=20)
-    except requests.RequestException:
-        raise sp.RetryLater()
-    kind = str(r.headers.get("Content-Type", "")).lower()
-    if r.status_code == 429:
-        try:
-            wait = int(r.headers.get("Retry-After", ""))
-        except ValueError:
-            wait = None
-        raise sp.RetryLater(wait)
-    if r.status_code >= 500:
-        raise sp.RetryLater()
-    if (r.status_code == 403 and "json" not in kind) or ("html" in kind and r.status_code in (401, 403)):
-        raise ExchangeProblem("Ubisoft's filter blocked the ticket exchange (HTTP "
-                              + str(r.status_code) + ", the reply was not Ubisoft's usual JSON).",
-                              blocked=True)
-    if r.status_code != 200:
-        raise ExchangeProblem("Ubisoft did not accept the ticket exchange (HTTP "
-                              + str(r.status_code) + ")." + sp.reply_hint(r))
-    try:
-        data = r.json()
-    except ValueError:
-        raise ExchangeProblem("Ubisoft sent an exchange reply the bot could not read.")
-    if not isinstance(data, dict):
-        raise ExchangeProblem("Ubisoft sent an exchange reply the bot could not read.")
-    ticket = data.get("ticket")
-    if not ticket:
-        if data.get("twoFactorAuthenticationTicket"):
-            raise ExchangeProblem("Ubisoft asked for 2-step verification, which the bot cannot enter.")
-        raise ExchangeProblem("Ubisoft did not return a ticket from the exchange.")
-    new_session = data.get("sessionId")
-    if not new_session:
-        raise ExchangeProblem("Ubisoft did not return a session ID from the exchange.")
-    return "Ubi_v1 t=" + str(ticket), str(new_session), parse_expiry(data.get("expiration"))
+def upgrade_text():
+    value = os.environ.get("UPGRADE_CONTACT_ID", "").strip()
+    contact = value if value.isdigit() else UPGRADE_CONTACT_DEFAULT
+    return "make a ticket or message <@" + contact + "> to upgrade or gain more slots."
 
 
-def season_stats_for(payload, pids):
-    """Reads a full_profiles reply and returns {profile id: stats} for the players it contains.
-
-    stats = {"rank": name, "rank_num": int, "kd": float or None, "wl": percent or None,
-             "wins": int, "losses": int}. The reply's exact shape is not documented, so this
-    walks the reply looking for blocks that have a "profile" with a "rank" (same approach as
-    siege_presence.rank_line) and matches them to players by profile.id. Players the reply does
-    not mention (for example because they hide their stats) are simply left out."""
-    found = sp.find_skill_profiles(payload)
-    out = {}
-    for pid in pids:
-        mine = [i for i in found
-                if str((i.get("profile") or {}).get("id") or "").lower() == pid.lower()]
-        if not mine and len(pids) == 1:
-            mine = found      # one player asked for: everything in the reply is theirs
-        if not mine:
-            continue
-        pc = [i for i in mine
-              if str(i["profile"].get("platform_family") or "pc").lower() == "pc"] or mine
-        exact = [i for i in pc if str(i["profile"].get("board_id") or "").lower() == "ranked"]
-        loose = [i for i in pc if "ranked" in str(i["profile"].get("board_id") or "").lower()]
-        item = (exact or loose or pc)[0]
-        profile = item["profile"]
-        season = item.get("season_statistics") or {}
-        outcomes = season.get("match_outcomes") or {}
-        wins, losses = sp.to_int(outcomes.get("wins")), sp.to_int(outcomes.get("losses"))
-        kills, deaths = sp.to_int(season.get("kills")), sp.to_int(season.get("deaths"))
-        out[pid] = {
-            "rank": sp.rank_name(profile.get("rank")),
-            "rank_num": sp.to_int(profile.get("rank")),
-            "kd": (kills / deaths) if deaths else None,
-            "wl": (100.0 * wins / (wins + losses)) if (wins + losses) else None,
-            "wins": wins,
-            "losses": losses,
-        }
-    return out
-
-
-def stats_text(entry, record=True):
-    """One short line like 'Gold III  ·  K/D 1.07  ·  W/L 52.4% (120-109)'. '' when unknown.
-    record=False drops the (wins-losses) part and rounds the win rate, for the compact picture."""
-    if not entry:
+def slot_notice(count, limit):
+    """The friendly 'you are full / capped' text, or "" when there is still room."""
+    if limit is None or count < limit:
         return ""
-    parts = []
-    if entry.get("rank"):
-        parts.append(entry["rank"])
-    if entry.get("kd") is not None:
-        parts.append("K/D %.2f" % entry["kd"])
-    if entry.get("wl") is not None:
-        if record:
-            parts.append("W/L %.1f%% (%d-%d)" % (entry["wl"], entry["wins"], entry["losses"]))
-        else:
-            parts.append("W/L %.0f%%" % entry["wl"])
-    return "  ·  ".join(parts)
+    how = ("To free up a slot, type **/untrack** in this channel and pick the player you want "
+           "to remove. ")
+    if count > limit:
+        return ("You're capped to " + str(limit) + " slots, so " + str(count - limit)
+                + " player(s) are locked. " + how + "Or " + upgrade_text())
+    return ("You've used " + str(count) + "/" + str(limit) + " slots. " + how
+            + "Or " + upgrade_text())
 
 
 def normalize_ticket(raw):
@@ -323,19 +243,19 @@ class LoginProblem(Exception):
     ticket (wrong password, captcha, 2-step verification...); refused=False means a temporary
     problem such as no connection or a Ubisoft error. The message never contains the password."""
 
-    def __init__(self, message, refused=True, blocked=False):
+    def __init__(self, message, refused=True):
         super().__init__(message)
         self.message = message
         self.refused = refused
-        self.blocked = blocked   # True: Ubisoft's bot filter answered (HTML / 403). Never retried.
 
 
 def ubi_login(email, password, app_id):
-    """Logs in with email + password and returns (authorization header value, session id).
+    """Logs in with email + password and returns (authorization header value, session id,
+    remember-me ticket or "").
 
     Same request as sp.login, but it never waits for typed input (a server has nobody to type a
-    2-step code), so a 2-step prompt becomes a LoginProblem instead. UNTESTED against the real
-    Ubisoft service. Runs in a worker thread."""
+    2-step code), so a 2-step prompt becomes a LoginProblem instead. Asks for a remember-me
+    ticket too (UNTESTED against the real Ubisoft service). Runs in a worker thread."""
     token = base64.b64encode((email + ":" + password).encode("utf-8")).decode("ascii")
     headers = {
         "Authorization": "Basic " + token,
@@ -346,15 +266,12 @@ def ubi_login(email, password, app_id):
         "Content-Type": "application/json",
     }
     try:
-        r = requests.post(sp.SESSIONS_URL, json={}, headers=sp.clean(headers), timeout=20)
+        r = requests.post(sp.SESSIONS_URL, json={"rememberMe": True}, headers=sp.clean(headers),
+                          timeout=20)
     except requests.RequestException:
         raise LoginProblem("Could not reach Ubisoft to log in.", refused=False)
     if r.status_code == 429 or r.status_code >= 500:
         raise LoginProblem("Ubisoft is busy (HTTP " + str(r.status_code) + ").", refused=False)
-    if r.status_code == 403 and "json" not in r.headers.get("Content-Type", "").lower():
-        raise LoginProblem("Ubisoft's bot filter blocks automatic login from a server (HTTP 403, "
-                           "an HTML page). The bot will not try again. Use /ticket instead.",
-                           blocked=True)
     if r.status_code != 200:
         raise LoginProblem("Ubisoft did not accept the login (HTTP " + str(r.status_code) + ")."
                            + sp.reply_hint(r) + " Check UBI_EMAIL, UBI_PASSWORD and UBI_APP_ID.")
@@ -373,10 +290,11 @@ def ubi_login(email, password, app_id):
     session_id = data.get("sessionId")
     if not session_id:
         raise LoginProblem("Ubisoft did not return a session ID.")
-    return "Ubi_v1 t=" + str(ticket), str(session_id)
+    return ("Ubi_v1 t=" + str(ticket), str(session_id),
+            str(data.get("rememberMeTicket") or ""))
 
 
-# ---------- remember-me ticket (UNTESTED; the same idea as in your other bot) ----------
+# ---------- remember-me ticket (UNTESTED) ----------
 def read_remember():
     """Reads remember.txt. Returns "" when it is missing or empty. Never prints it."""
     try:
@@ -401,10 +319,9 @@ def save_remember(value):
 def ubi_renew(remember, app_id):
     """UNTESTED: swaps a remember-me ticket for a fresh ticket, without a password.
 
-    Returns (authorization header value, session id, new remember-me ticket). The "rm_v1 t="
-    header and the "rememberMeTicket" field come from community knowledge, not from a page I
-    could check. One plain request; if Ubisoft's filter answers (403 / an HTML page) it raises
-    LoginProblem(blocked=True) and the bot never tries again. Runs in a worker thread."""
+    Returns (authorization header value, session id, new remember-me ticket). The header format
+    ("rm_v1 t=...") and the "rememberMeTicket" field name come from community knowledge, not
+    from Ubisoft's published docs. Raises LoginProblem. Runs in a worker thread."""
     headers = {
         "Authorization": "rm_v1 t=" + remember,
         "Ubi-AppId": app_id,
@@ -420,9 +337,6 @@ def ubi_renew(remember, app_id):
         raise LoginProblem("Could not reach Ubisoft to renew the ticket.", refused=False)
     if r.status_code == 429 or r.status_code >= 500:
         raise LoginProblem("Ubisoft is busy (HTTP " + str(r.status_code) + ").", refused=False)
-    if r.status_code == 403 and "json" not in r.headers.get("Content-Type", "").lower():
-        raise LoginProblem("Ubisoft's filter blocked the ticket renewal (HTTP 403, an HTML page). "
-                           "The bot will not try again. Use /ticket instead.", blocked=True)
     if r.status_code != 200:
         raise LoginProblem("Ubisoft refused the remember-me ticket (HTTP "
                            + str(r.status_code) + ")." + sp.reply_hint(r))
@@ -503,10 +417,12 @@ def classify(status):
         return "wait"
     if low.startswith("unknown"):
         return "unknown"
+    # Check queue FIRST: queue text can also contain "menu" or "lobby".
+    if any(w in low for w in ("queu", "looking for", "searching", "matchmaking",
+                              "finding", "find match", "in search")):
+        return "queue"
     if low.startswith("in lobby") or "menu" in low:
         return "lobby"
-    if "queu" in low or "looking for" in low or "searching" in low or "matchmaking" in low:
-        return "queue"
     return "match"
 
 
@@ -516,17 +432,18 @@ HEAD_H = 60
 ROW_H = 134
 AVATAR_SIZE = 84
 ACT_X = 410
-BG = (8, 8, 10)
-ROW_BG = (20, 20, 24)
-HEAD_COLOUR = (230, 40, 55)
-WHITE = (245, 245, 247)
-SOFT = (205, 205, 210)
-GREY = (135, 135, 142)
-ACCENT = (200, 25, 40)
-STATE_COLOUR = {"match": (235, 40, 55), "queue": (255, 150, 40), "lobby": (240, 240, 244),
-                "unknown": (135, 135, 142), "wait": (135, 135, 142)}
+BG = (12, 18, 18)             # near-black green
+ROW_BG = (22, 33, 32)         # tile colour
+HEAD_COLOUR = (94, 234, 190)  # mint
+WHITE = (240, 249, 246)
+SOFT = (168, 192, 186)
+GREY = (108, 132, 127)
+ACCENT = (45, 212, 160)       # mint accent
+TILE_BG = (30, 52, 49)        # letter tile when there is no profile picture
+STATE_COLOUR = {"match": (255, 84, 140), "queue": (250, 204, 21), "lobby": (52, 211, 153),
+                "unknown": (108, 132, 127), "wait": (108, 132, 127), "locked": (96, 104, 102)}
 STATE_LABEL = {"match": "in match", "queue": "queuing", "lobby": "in lobby",
-               "unknown": "unknown", "wait": "waiting"}
+               "unknown": "unknown", "wait": "waiting", "locked": "locked"}
 FONT_FILES = {
     False: ("/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
             "/usr/share/fonts/dejavu/DejaVuSans.ttf", "DejaVuSans.ttf", "arial.ttf"),
@@ -595,131 +512,81 @@ def paste_avatar(img, x, y, size, row, avatar_cache, radius):
         except Exception:
             tile = None
     if tile is None:
-        tile = Image.new("RGB", (size, size), (45, 18, 22))
+        tile = Image.new("RGB", (size, size), TILE_BG)
         ImageDraw.Draw(tile).text((size // 2, size // 2), row["name"][:1].upper(),
                                   fill=WHITE, font=get_font(int(size * 0.48), True), anchor="mm")
+    if row["kind"] == "locked":
+        tile = tile.convert("L").convert("RGB")      # greyed-out picture for a locked player
     mask = Image.new("L", (size, size), 0)
     ImageDraw.Draw(mask).rounded_rectangle([0, 0, size - 1, size - 1], radius=radius, fill=255)
     img.paste(tile, (x, y), mask)
 
 
-BIG_MAX_ROWS = 4     # up to this many players: the big, roomy table
-CARD_W = 560         # compact layout: width of one column
-CARD_H = 76
-CARD_HEAD_H = 46
+TILE_W = 340         # one player tile
+TILE_H = 116
+PAD = 6              # edge of the picture
+GAP = 8              # space between tiles
 
 
-def build_big_image(rows, avatar_cache):
-    # A taller row (room for one more line) only when somebody has stats to show.
-    has_stats = any(r.get("stats") for r in rows)
-    ROW_H = 158 if has_stats else 134
-    shift = (ROW_H - 134) // 2          # keeps the name block centred in the taller row
-    height = HEAD_H + ROW_H * len(rows) + 6
-    img = Image.new("RGB", (IMG_W, height), BG)
-    d = ImageDraw.Draw(img)
-    head_font = get_font(26)
-    d.text((30, 16), "Player", fill=HEAD_COLOUR, font=head_font)
-    d.text((ACT_X, 16), "Activity", fill=HEAD_COLOUR, font=head_font)
-    d.rectangle([0, HEAD_H - 4, IMG_W, HEAD_H - 2], fill=ACCENT)
-
-    for i, row in enumerate(rows):
-        top = HEAD_H + i * ROW_H
-        bottom = top + ROW_H - 4
-        colour = STATE_COLOUR[row["kind"]]
-        d.rectangle([0, top, IMG_W, bottom], fill=ROW_BG)
-        d.rectangle([0, top, 5, bottom], fill=colour)
-
-        ax, ay = 24, top + (ROW_H - 4 - AVATAR_SIZE) // 2
-        paste_avatar(img, ax, ay, AVATAR_SIZE, row, avatar_cache, 8)
-
-        tx = ax + AVATAR_SIZE + 18
-        name_font = fit_font(d, row["name"], 34, ACT_X - tx - 16, bold=True)
-        d.text((tx, top + 26 + shift), row["name"], fill=WHITE, font=name_font)
-        d.text((tx, top + 26 + 46 + shift), STATE_LABEL[row["kind"]], fill=colour,
-               font=get_font(26))
-
-        big, small = row["big"], row["small"]
-        y = top + 14
-        d.text((ACT_X, y), big, fill=WHITE,
-               font=fit_font(d, big, 28, IMG_W - ACT_X - 20, bold=(row["kind"] != "unknown")))
-        y += 40
-        if small:
-            d.text((ACT_X, y), small, fill=SOFT, font=fit_font(d, small, 24, IMG_W - ACT_X - 20))
-        if row.get("stats"):
-            room = IMG_W - ACT_X - 20
-            for size in (24, 22, 20):               # the full line (with the W-L record) if it fits
-                line, font = row["stats"], get_font(size, True)
-                if d.textlength(line, font=font) <= room:
-                    break
-            else:                                    # otherwise the shorter line, at a bigger size
-                line = row.get("stats_short") or row["stats"]
-                font = fit_font(d, line, 24, room, bold=True)
-            d.text((ACT_X, top + 88), line, fill=WHITE, font=font)
-        d.text((ACT_X, bottom - 36), row["time"], fill=GREY, font=get_font(22))
-    out = io.BytesIO()
-    img.save(out, format="PNG")
-    return out.getvalue()
+def blend(colour, base, amount):
+    """Mixes a colour into a base colour (amount 0..1) for soft chip backgrounds."""
+    return tuple(int(base[i] * (1 - amount) + colour[i] * amount) for i in range(3))
 
 
-def build_compact_image(rows, avatar_cache):
-    """Many players: smaller cards in 2 (or 3) columns, so the picture is wide, not tall.
-    Discord shrinks tall pictures a lot, which makes the text too small to read."""
-    cols = 2 if len(rows) <= 16 else 3
-    per_col = -(-len(rows) // cols)          # rows in each column, filled top to bottom
-    width = CARD_W * cols
-    # Taller cards (one more line) only when somebody has stats to show.
-    CARD_H = 98 if any(r.get("stats_short") for r in rows) else 76
-    shift = (CARD_H - 76) // 2          # keeps the name block centred in a taller card
-    height = CARD_HEAD_H + per_col * CARD_H + 4
-    img = Image.new("RGB", (width, height), BG)
-    d = ImageDraw.Draw(img)
-    head_font = get_font(22)
-    av = 56
-    name_x_off = 14 + av + 12
-    act_off = 262
-    for c in range(cols):
-        x0 = c * CARD_W
-        d.text((x0 + name_x_off, 11), "Player", fill=HEAD_COLOUR, font=head_font)
-        d.text((x0 + act_off + 14, 11), "Activity", fill=HEAD_COLOUR, font=head_font)
-    d.rectangle([0, CARD_HEAD_H - 4, width, CARD_HEAD_H - 2], fill=ACCENT)
+def draw_tile(img, d, x0, y0, row, avatar_cache):
+    """One player tile: round picture with a coloured ring, name, state chip, activity line."""
+    colour = STATE_COLOUR[row["kind"]]
+    locked = row["kind"] == "locked"
+    d.rounded_rectangle([x0, y0, x0 + TILE_W - 1, y0 + TILE_H - 1], radius=20, fill=ROW_BG)
 
-    for i, row in enumerate(rows):
-        c, r = divmod(i, per_col)
-        x0 = c * CARD_W
-        top = CARD_HEAD_H + r * CARD_H
-        bottom = top + CARD_H - 4
-        colour = STATE_COLOUR[row["kind"]]
-        d.rectangle([x0, top, x0 + CARD_W - 6, bottom], fill=ROW_BG)
-        d.rectangle([x0, top, x0 + 4, bottom], fill=colour)
-        paste_avatar(img, x0 + 14, top + (CARD_H - 4 - av) // 2, av, row, avatar_cache, 6)
+    av = 60
+    ax, ay = x0 + 20, y0 + 18
+    d.ellipse([ax - 5, ay - 5, ax + av + 4, ay + av + 4], outline=colour, width=3)
+    paste_avatar(img, ax, ay, av, row, avatar_cache, av // 2)
 
-        nx = x0 + name_x_off
-        d.text((nx, top + 8 + shift), row["name"], fill=WHITE,
-               font=fit_font(d, row["name"], 26, act_off - name_x_off - 10, bold=True))
-        d.text((nx, top + 42 + shift), STATE_LABEL[row["kind"]], fill=colour, font=get_font(21))
+    tx = x0 + 100
+    name_font = fit_font(d, row["name"], 22, TILE_W - 100 - 16, bold=True)
+    d.text((tx, y0 + 16), row["name"], fill=GREY if locked else WHITE, font=name_font)
 
-        ax_ = x0 + act_off + 14
-        room = CARD_W - act_off - 30
-        d.text((ax_, top + 6), row["big"], fill=WHITE,
-               font=fit_font(d, row["big"], 22, room, bold=(row["kind"] != "unknown")))
-        if row["small"]:
-            d.text((ax_, top + 30), row["small"], fill=SOFT, font=fit_font(d, row["small"], 19, room))
-        short = row.get("stats_short") or ""
-        if short:
-            d.text((ax_, top + 50), short, fill=WHITE, font=fit_font(d, short, 19, room, bold=True))
-            d.text((ax_, top + 72), row["time"], fill=GREY, font=get_font(18))
-        else:
-            d.text((ax_, top + 50), row["time"], fill=GREY, font=get_font(18))
-    out = io.BytesIO()
-    img.save(out, format="PNG")
-    return out.getvalue()
+    label = STATE_LABEL[row["kind"]].upper()
+    chip_font = get_font(13, True)
+    chip_w = int(d.textlength(label, font=chip_font)) + 22
+    d.rounded_rectangle([tx, y0 + 50, tx + chip_w, y0 + 72], radius=11,
+                        fill=blend(colour, ROW_BG, 0.28))
+    d.text((tx + chip_w // 2, y0 + 61), label, fill=colour, font=chip_font, anchor="mm")
+    if row["time"]:
+        d.text((x0 + TILE_W - 16, y0 + 61), row["time"], fill=GREY, font=get_font(13),
+               anchor="rm")
+
+    if locked:
+        line, line_colour = "Slot locked. Upgrade to unlock", GREY
+    elif row["kind"] in ("unknown", "wait"):
+        line, line_colour = "Activity unavailable", GREY
+    else:
+        line = row["big"] + ((" \u00B7 " + row["small"]) if row["small"] else "")
+        line_colour = SOFT
+    d.rounded_rectangle([x0 + 18, y0 + 86, x0 + TILE_W - 18, y0 + 87], radius=1,
+                        fill=blend(colour, ROW_BG, 0.35))
+    d.text((x0 + 20, y0 + 93), line, fill=line_colour,
+           font=fit_font(d, line, 16, TILE_W - 40, bold=False))
 
 
 def build_board_image(rows, avatar_cache):
-    """Draws the dark status table and returns it as PNG bytes. Runs in a worker thread."""
-    if len(rows) <= BIG_MAX_ROWS:
-        return build_big_image(rows, avatar_cache)
-    return build_compact_image(rows, avatar_cache)
+    """Draws the status board (a grid of player tiles) and returns PNG bytes.
+    Runs in a worker thread. One column for 1-2 players, two columns for more."""
+    count = len(rows)
+    cols = 1 if count <= 2 else 2
+    nrows = -(-count // cols)
+    width = PAD * 2 + cols * TILE_W + (cols - 1) * GAP
+    height = PAD * 2 + nrows * TILE_H + (nrows - 1) * GAP
+    img = Image.new("RGB", (width, height), BG)
+    d = ImageDraw.Draw(img)
+    for i, row in enumerate(rows):
+        r, c = divmod(i, cols)
+        draw_tile(img, d, PAD + c * (TILE_W + GAP), PAD + r * (TILE_H + GAP), row, avatar_cache)
+    out = io.BytesIO()
+    img.save(out, format="PNG")
+    return out.getvalue()
 
 
 def local_time_text(ts):
@@ -733,29 +600,104 @@ def local_time_text(ts):
     return moment.strftime("%I:%M %p %Z").lstrip("0")
 
 
+# ---------- match detection ----------
+MATCH_START_WINDOW = 600     # seconds: two players' match starts must be this close to be grouped
+MATCH_UNKNOWN_GRACE = 90     # seconds an "unknown" blip still counts as being in the match
+MATCH_COLOUR = 0xFF548C
+ROUND_RE = re.compile(r"round\s+(\d+)\s*/\s*(\d+)", re.I)
+
+
+def parse_match_text(text):
+    """'Legend Division - Round 4/12' -> ('Legend Division', (4, 12)). The mode is the first
+    part; the round is None when the text has no 'Round x/y'."""
+    parts = [p.strip() for p in str(text).split(" - ") if p.strip()]
+    label = parts[0] if parts else ""
+    m = ROUND_RE.search(str(text))
+    return label, ((int(m.group(1)), int(m.group(2))) if m else None)
+
+
+def same_match(a, b):
+    """Do two players' activities look like the same match? Same mode, rounds within 1 of each
+    other (polls are not perfectly in step), and match starts close together when both are known."""
+    if a["label"].lower() != b["label"].lower():
+        return False
+    if (a["round"] is None) != (b["round"] is None):
+        return False
+    if a["round"] and abs(a["round"][0] - b["round"][0]) > 1:
+        return False
+    if a["start"] and b["start"] and abs(a["start"] - b["start"]) > MATCH_START_WINDOW:
+        return False
+    return True
+
+
+def group_matches(infos):
+    """infos: profile id -> match info dict. Returns lists of profile ids (2 or more each)
+    that look like the same match, in the order given."""
+    ids = list(infos)
+    parent = {pid: pid for pid in ids}
+
+    def find(x):
+        while parent[x] != x:
+            parent[x] = parent[parent[x]]
+            x = parent[x]
+        return x
+
+    for i, a in enumerate(ids):
+        for b in ids[i + 1:]:
+            if same_match(infos[a], infos[b]):
+                parent[find(a)] = find(b)
+    groups = {}
+    for pid in ids:
+        groups.setdefault(find(pid), []).append(pid)
+    return [g for g in groups.values() if len(g) >= 2]
+
+
 class Board:
     """One status message in one channel, with its own list of players.
 
-    players: profile id -> {"name": str, "notify": set of Discord user ids}
+    players: profile id -> {"name": str, "notify": set of Discord user ids, "custom": bool}
+    "custom" is True when the name was typed by hand with /track (it is never auto-updated).
+    owner_id: the Discord user this channel belongs to (their roles decide the slot limit).
+    limit: how many players may be active (None = no limit). The oldest-added players stay
+    active; the rest are LOCKED (shown greyed out, never asked about, never pinged).
     The live activity text of each player is NOT stored here; it is shared by all boards
     (SiegeBot.presence), so a player on two boards is only asked about once.
     """
 
-    def __init__(self, channel_id, message_id):
+    def __init__(self, channel_id, message_ids=None):
         self.channel_id = int(channel_id)
-        self.message_id = int(message_id)
+        self.message_ids = [int(m) for m in (message_ids or []) if m]   # one message per page
         self.players = {}
-        self.render_sig = None
+        self.render_sigs = {}      # page number -> what that page's message last showed
+        self.owner_id = None
+        self.limit = None
+
+    def pages(self):
+        """The players split into pages of PAGE_SIZE: a list of lists of (profile id, entry)."""
+        items = list(self.players.items())
+        return [items[i:i + PAGE_SIZE] for i in range(0, len(items), PAGE_SIZE)] or [[]]
+
+    def locked_pids(self):
+        """Players past the limit (the newest ones), as a set of profile ids."""
+        if self.limit is None:
+            return set()
+        return set(list(self.players)[self.limit:])
+
+    def active_pids(self):
+        """Players inside the limit, oldest first."""
+        locked = self.locked_pids()
+        return [pid for pid in self.players if pid not in locked]
 
 
 class NotifyButton(discord.ui.Button):
     """One button per tracked player. Pressing it toggles a queue ping for whoever pressed."""
 
-    def __init__(self, board, pid, name, count):
+    def __init__(self, board, pid, name, count, locked=False):
         label = name[:60] + ((" (" + str(count) + ")") if count else "")
-        super().__init__(label=label, emoji="\U0001F514",
-                         style=discord.ButtonStyle.primary if count else discord.ButtonStyle.secondary,
-                         custom_id="notify:" + pid)
+        super().__init__(label=label, emoji="\U0001F512" if locked else "\U0001F514",
+                         style=(discord.ButtonStyle.primary if count and not locked
+                                else discord.ButtonStyle.secondary),
+                         custom_id="notify:" + pid, disabled=locked)
         self.board = board
         self.pid = pid
 
@@ -771,17 +713,6 @@ class SiegeBot(discord.Client):
         self.presence = {}           # profile id -> {status, since, checked}, shared by all boards
         self.legacy = []           # old one-embed-per-player messages, deleted once at start
         self.avatars = {}          # profile id -> (picture bytes or None, time fetched)
-        self.stats = {}            # profile id -> season stats (see season_stats_for)
-        self.stats_checked = {}    # profile id -> when its stats were last asked for
-        self.stats_note = ""       # why stats are not shown (empty when fine); shown in the footer
-        self.stats_cred = None     # ticket exchanged for the rank route (memory only, never saved)
-        self.last_exchange = 0.0   # when the last exchange attempt started
-        self.exchange_failures = 0   # refused exchanges in a row
-        self.exchange_disabled = False   # too many refusals: stop until a new ticket is pasted
-        self.exchange_blocked = False    # Ubisoft's filter answered: stop until the bot restarts
-        self.stats_off_until = 0.0  # no rank requests before this time (after a refusal / 429)
-        self.stats_last_request = 0.0
-        self.stats_wake = None
         self.alert = None          # {"channel_id", "message_id"} of the "ticket expired" alert
         self.stopped_reason = ""   # set when Ubisoft refuses; cleared once ticket.txt changes
         self.waiting_for_ticket = False
@@ -792,17 +723,19 @@ class SiegeBot(discord.Client):
         self.ticket_mtime = 0.0
         self.last_request = 0.0
         self.synced = False
+        self.debug_last = {}       # profile id -> last raw presence text logged (DEBUG_PLAYER)
+        self.matches = {}          # channel id -> list of live shared-match groups
+        self.name_cursor = 0       # which player gets the next name check
+        self.last_name_check = 0.0
+        self.render_task = None    # background board redraw, so Discord rate limits never stall polling
         # automatic login (only used when UBI_EMAIL and UBI_PASSWORD are set)
         self.email = ""
         self.password = ""
+        self.remember = read_remember()   # long-lived remember-me ticket (kept in remember.txt)
         self.last_login = 0.0      # when the last login attempt started
-        self.remember = read_remember()   # long-lived remember-me ticket (remember.txt)
-        self.renew_seen = None     # the ticket the renewal clock is counting for
-        self.renew_base = time.time()
         self.login_ok_at = 0.0     # when the current ticket came from a login (0 = it did not)
         self.login_failures = 0    # failed logins in a row
         self.login_disabled = False
-        self.remember = read_remember()   # long-lived remember-me ticket (remember.txt)
         self.login_error = ""
 
     # ---------- shared player info ----------
@@ -815,10 +748,11 @@ class SiegeBot(discord.Client):
         return self.presence.get(pid) or {"status": None, "since": time.time(), "checked": None}
 
     def all_pids(self):
-        """Every tracked player on every board, each one once, in a steady order."""
+        """Every ACTIVE tracked player on every board (locked ones are skipped), each one once,
+        in a steady order."""
         seen = {}
         for board in self.boards.values():
-            for pid in board.players:
+            for pid in board.active_pids():
                 seen.setdefault(pid, None)
         return list(seen)
 
@@ -828,19 +762,107 @@ class SiegeBot(discord.Client):
                 return board.players[pid]["name"]
         return "Player " + pid[:8]
 
+    async def refresh_one_name(self):
+        """Asks Ubisoft for ONE tracked player's current name (rotating through everyone) and
+        updates every board that shows that player, unless the name was typed by hand with
+        /track. Returns True if a name changed."""
+        if self.ubi is None or self.waiting_for_ticket:
+            return False
+        pids = [pid for pid in self.all_pids()
+                if any(pid in b.players and not b.players[pid].get("custom")
+                       for b in self.boards.values())]
+        if not pids:
+            return False
+        self.name_cursor %= len(pids)
+        pid = pids[self.name_cursor]
+        self.name_cursor += 1
+        auth, session_id, app_id = self.ubi
+        try:
+            new_name = await asyncio.to_thread(sp.fetch_profile_name, pid, auth, session_id, app_id)
+        except (sp.AuthError, sp.RetryLater):
+            return False       # the normal poll handles ticket problems
+        if not new_name:
+            return False
+        new_name = new_name[:40]
+        changed = False
+        for board in self.boards.values():
+            entry = board.players.get(pid)
+            if entry and not entry.get("custom") and entry["name"] != new_name:
+                print(sp.stamp() + "  Name changed: " + entry["name"] + " -> " + new_name)
+                entry["name"] = new_name
+                changed = True
+        if changed:
+            self.save()
+        return changed
+
     def prune_status(self):
         """Forgets the live status of players no board tracks any more."""
         keep = set(self.all_pids())
         for pid in list(self.presence):
             if pid not in keep:
                 del self.presence[pid]
-        for table in (self.stats, self.stats_checked):
-            for pid in list(table):
-                if pid not in keep:
-                    del table[pid]
 
     def stopped_text(self):
         return self.stopped_reason if self.waiting_for_ticket else ""
+
+    # ---------- slot limits ----------
+    async def limit_for_owner(self, board, member=None):
+        """How many players this board may track, from its owner's roles. None = no limit.
+        member: the owner as a Member if the caller already has them (saves a request).
+        If Discord cannot be reached, the board keeps the limit it has."""
+        if not limits_enabled() or board.owner_id is None or self.is_owner(board.owner_id):
+            return None
+        if member is None or getattr(member, "id", None) != board.owner_id \
+                or not hasattr(member, "roles"):
+            member = None
+            try:
+                channel = self.get_channel(board.channel_id) or await self.fetch_channel(board.channel_id)
+            except discord.HTTPException:
+                return board.limit
+            guild = getattr(channel, "guild", None)
+            if guild is None:
+                return board.limit
+            try:
+                # Always ask Discord (not the cache): without the members intent a cached
+                # member's roles can be out of date, and a lost role must lower the limit.
+                member = await guild.fetch_member(board.owner_id)
+            except discord.NotFound:
+                return 0        # the owner left the server: every slot is locked
+            except discord.HTTPException:
+                return board.limit
+        return limit_from_roles({role.id for role in member.roles})
+
+    async def sync_board_limit(self, board, member=None):
+        """Re-checks one board's limit now and redraws it if the limit changed."""
+        limit = await self.limit_for_owner(board, member)
+        if limit != board.limit:
+            board.limit = limit
+            await self.render_board(board, stopped=self.stopped_text())
+            self.wake.set()
+
+    async def refresh_limits(self):
+        """Re-checks every board's limit. Returns True if any limit changed."""
+        changed = False
+        for board in list(self.boards.values()):
+            limit = await self.limit_for_owner(board)
+            if limit != board.limit:
+                print(sp.stamp() + "  Slot limit changed for a channel: "
+                      + str(board.limit) + " -> " + str(limit))
+                board.limit = limit
+                changed = True
+        return changed
+
+    async def limit_loop(self):
+        """Every few minutes, checks the channel owners' roles so a lost role lowers the limit."""
+        await self.wait_until_ready()
+        while True:
+            await asyncio.sleep(LIMIT_CHECK_GAP)
+            try:
+                if await self.refresh_limits():
+                    await self.render_all()
+                    self.wake.set()
+            except Exception as e:      # never let this loop die
+                print(sp.stamp() + "  Slot limit check failed (" + type(e).__name__ + ").")
 
     # ---------- saving ----------
     def read_players(self, items, board):
@@ -854,7 +876,7 @@ class SiegeBot(discord.Client):
                     except (ValueError, TypeError):
                         pass
                 board.players[pid] = {"name": str(item.get("name") or "Tracked player")[:40],
-                                      "notify": notify}
+                                      "notify": notify, "custom": bool(item.get("custom"))}
                 self.ensure_status(pid)
             except (KeyError, ValueError, TypeError):
                 continue
@@ -862,12 +884,21 @@ class SiegeBot(discord.Client):
     def add_board(self, ref, players):
         """Registers a board from a saved {"channel_id", "message_id"}; returns it or None."""
         try:
-            board = Board(ref["channel_id"], ref["message_id"])
-        except (KeyError, ValueError, TypeError):
+            ids = ref.get("message_ids")
+            if not isinstance(ids, list):
+                ids = [ref["message_id"]]       # older save files had a single message
+            board = Board(ref["channel_id"], ids)
+        except (KeyError, ValueError, TypeError, AttributeError):
             return None
+        try:
+            if ref.get("owner_id"):
+                board.owner_id = int(ref["owner_id"])
+        except (ValueError, TypeError, AttributeError):
+            board.owner_id = None
         if board.channel_id in self.boards:
             # Two saved boards for one channel (can only happen with old data): keep the first.
-            self.legacy.append({"channel_id": board.channel_id, "message_id": board.message_id})
+            for mid in board.message_ids:
+                self.legacy.append({"channel_id": board.channel_id, "message_id": mid})
             return None
         self.read_players(players, board)
         self.boards[board.channel_id] = board
@@ -881,6 +912,19 @@ class SiegeBot(discord.Client):
             return
         migrated = False
         if isinstance(data, dict):
+            for ref in data.get("match_messages") or []:
+                try:
+                    self.legacy.append({"channel_id": int(ref["channel_id"]),
+                                        "message_id": int(ref["message_id"])})
+                except (KeyError, ValueError, TypeError):
+                    pass
+            saved_roles = data.get("slot_roles")
+            if isinstance(saved_roles, dict):
+                for rid, slots in saved_roles.items():
+                    try:
+                        SAVED_SLOT_ROLES[int(rid)] = int(slots)
+                    except (ValueError, TypeError):
+                        pass
             alert = data.get("alert")
             if isinstance(alert, dict):
                 try:
@@ -915,8 +959,14 @@ class SiegeBot(discord.Client):
 
     def save(self):
         data = {"alert": self.alert,
-                "boards": [{"channel_id": b.channel_id, "message_id": b.message_id,
+                "slot_roles": {str(rid): slots for rid, slots in SAVED_SLOT_ROLES.items()},
+                "match_messages": [{"channel_id": cid, "message_id": g["message_id"]}
+                                   for cid, groups in self.matches.items() for g in groups
+                                   if g.get("message_id")],
+                "boards": [{"channel_id": b.channel_id, "message_ids": b.message_ids,
+                            "owner_id": b.owner_id,
                             "players": [{"profile_id": pid, "name": p["name"],
+                                         "custom": bool(p.get("custom")),
                                          "notify": sorted(p["notify"])}
                                         for pid, p in b.players.items()]}
                            for b in self.boards.values()]}
@@ -929,11 +979,9 @@ class SiegeBot(discord.Client):
     # ---------- start up ----------
     async def setup_hook(self):
         self.wake = asyncio.Event()
-        self.stats_wake = asyncio.Event()
         self.load()
         asyncio.create_task(self.poll_loop())
-        asyncio.create_task(self.stats_loop())
-        asyncio.create_task(self.reminder_loop())
+        asyncio.create_task(self.limit_loop())
 
     async def sync_commands(self, guild):
         self.tree.copy_global_to(guild=guild)
@@ -957,7 +1005,12 @@ class SiegeBot(discord.Client):
                 except discord.HTTPException:
                     pass  # already gone, or no permission: not a problem
             self.legacy = []
+            try:
+                await self.refresh_limits()
+            except Exception as e:
+                print(sp.stamp() + "  Slot limit check failed (" + type(e).__name__ + ").")
             await self.render_all(force=True)
+            self.wake.set()
             if not self.waiting_for_ticket:
                 await self.resolve_alert()
 
@@ -965,42 +1018,47 @@ class SiegeBot(discord.Client):
         await self.sync_commands(guild)
 
     # ---------- the boards ----------
-    async def message_parts(self, board, stopped=""):
-        """Returns (text, picture bytes or None) for one board's message."""
+    async def message_parts(self, board, page=0, stopped=""):
+        """Returns (text, picture bytes or None) for one page (one message) of a board."""
+        pages = board.pages()
+        locked = board.locked_pids()
         rows = []
-        for pid, p in board.players.items():
+        for pid, p in pages[page]:
+            if pid in locked:
+                rows.append({"pid": pid, "name": p["name"], "kind": "locked", "big": "",
+                             "small": "", "time": ""})
+                continue
             st = self.status_for(pid)
             kind = classify(st["status"])
             big, small = activity_lines(st["status"], kind)
-            entry = self.stats.get(pid)
             rows.append({"pid": pid, "name": p["name"], "kind": kind, "big": big, "small": small,
-                         "time": local_time_text(st["since"]) if st["status"] else "",
-                         "stats": stats_text(entry), "stats_short": stats_text(entry, record=False)})
+                         "time": local_time_text(st["since"]) if st["status"] else ""})
         lines = []
         if stopped:
             lines.append("\u26D4 **Tracking stopped.** " + stopped)
         if not rows:
             lines.append("Nobody is being tracked. Use /track to add someone.")
-        else:
+        elif page == 0:
             lines.append("-# Updates about every " + str(self.poll) + "s  \u00B7  Unknown does not mean "
-                         "offline. Privacy settings can hide status.")
-            if any(r["stats"] for r in rows):
-                lines.append("-# K/D and W/L (wins / (wins + losses)) are for the current ranked "
-                             "season, refreshed about every " + str(STATS_REFRESH // 60) + " minutes.")
-            elif self.stats_note:
-                lines.append("-# Rank / K/D / W/L not shown: " + self.stats_note)
+                         "offline. Privacy settings can hide status."
+                         + ("  \u00B7  Page 1/" + str(len(pages)) if len(pages) > 1 else ""))
+        if locked and page == 0:
+            lines.append("\U0001F512 " + str(len(locked)) + " player(s) locked: this channel is "
+                         "capped to " + str(board.limit) + " slots. Please " + upgrade_text())
         png = None
         if rows:
             png = await asyncio.to_thread(build_board_image, rows, self.avatars)
         return "\n".join(lines)[:1900], png
 
-    def make_view(self, board):
-        """The row of bell buttons (None when nobody is tracked on this board)."""
-        if not board.players:
+    def make_view(self, board, page=0):
+        """The bell buttons for one page (None when that page has nobody on it)."""
+        players = board.pages()[page]
+        if not players:
             return None
+        locked = board.locked_pids()
         view = discord.ui.View(timeout=None)
-        for pid, p in list(board.players.items())[:MAX_BUTTONS]:
-            view.add_item(NotifyButton(board, pid, p["name"], len(p["notify"])))
+        for pid, p in players:
+            view.add_item(NotifyButton(board, pid, p["name"], len(p["notify"]), pid in locked))
         return view
 
     async def toggle_notify(self, interaction, board, pid):
@@ -1009,76 +1067,266 @@ class SiegeBot(discord.Client):
             await interaction.response.send_message("That player is not tracked any more.",
                                                     ephemeral=True)
             return
+        if pid in board.locked_pids():
+            await interaction.response.send_message(
+                "That slot is locked. Please " + upgrade_text(), ephemeral=True)
+            return
         user_id = interaction.user.id
         if user_id in entry["notify"]:
             entry["notify"].discard(user_id)
-            reply = "Okay, I won't ping you when " + entry["name"] + " starts queuing."
+            reply = "Okay, I won't ping you about " + entry["name"] + " any more."
         elif len(entry["notify"]) >= MAX_NOTIFY:
             await interaction.response.send_message(
                 "Too many people are already subscribed to " + entry["name"] + ".", ephemeral=True)
             return
         else:
             entry["notify"].add(user_id)
-            reply = ("Okay, I'll ping you when " + entry["name"] + " starts queuing. "
-                     "Press the button again to turn it off.")
+            reply = ("Okay, I'll ping you when " + entry["name"] + " gets out of a game "
+                     "(or starts queuing). Press the button again to turn it off.")
         self.save()
         await interaction.response.send_message(reply, ephemeral=True)
         await self.render_board(board, stopped=self.stopped_text())
 
-    async def notify_queue(self, board, entry):
+    async def notify_ping(self, board, entry, kind):
         """Pings everyone subscribed to this player on this board. Deletes itself after 30 seconds."""
         if not entry["notify"]:
             return
         users = sorted(entry["notify"])
+        what = "is queuing!" if kind == "queue" else "just got out of a game!"
         text = ("\U0001F514 " + " ".join("<@" + str(u) + ">" for u in users)
-                + " **" + entry["name"] + "** is queuing!")
+                + " **" + entry["name"] + "** " + what)
         mentions = discord.AllowedMentions(users=[discord.Object(id=u) for u in users])
         try:
             channel = self.get_channel(board.channel_id) or await self.fetch_channel(board.channel_id)
             await channel.send(text[:1900], allowed_mentions=mentions,
                                delete_after=NOTIFY_DELETE_AFTER)
         except discord.HTTPException:
-            print(sp.stamp() + "  Could not post the queue ping.")
+            print(sp.stamp() + "  Could not post the ping.")
+
+    # ---------- match detection ----------
+    def match_info(self, pid, now):
+        """How this player's current match looks, or None when they are not in one."""
+        st = self.presence.get(pid)
+        if not st or not st.get("status"):
+            return None
+        kind = classify(st["status"])
+        if kind == "match":
+            text = st["status"]
+        elif (kind == "unknown" and st.get("last_kind") == "match" and st.get("match_text")
+              and now - st["since"] < MATCH_UNKNOWN_GRACE):
+            text = st["match_text"]       # a short unknown blip: keep the last known match
+        else:
+            return None
+        label, rnd = parse_match_text(text)
+        return {"label": label, "round": rnd, "start": st.get("match_started")}
+
+    def match_embed(self, board, group, now):
+        names = [board.players[pid]["name"] for pid in board.players if pid in group["members"]]
+        infos = [self.match_info(pid, now) for pid in group["members"]]
+        infos = [i for i in infos if i]
+        label = infos[0]["label"].upper() if infos else ""
+        rounds = [i["round"] for i in infos if i["round"]]
+        detail = label
+        if rounds:
+            best = max(rounds)
+            detail += (" \u00B7 " if detail else "") + "Round " + str(best[0]) + "/" + str(best[1])
+        embed = discord.Embed(
+            title="Match detected",
+            description=("**" + str(len(names)) + " players** \u00B7 IN MATCH \u00B7 "
+                         + local_time_text(group["since"])
+                         + "\n\nPossible shared match:\n"
+                         + "\n".join("\u2022 " + n for n in names)),
+            colour=MATCH_COLOUR)
+        embed.set_footer(text=(detail + " \u00B7 " if detail else "")
+                         + "Best guess from matching mode, round and start time")
+        return embed, (tuple(names), detail)
+
+    async def post_match(self, board, group, now):
+        embed, sig = self.match_embed(board, group, now)
+        if sig == group.get("sig") and group.get("message_id"):
+            return
+        try:
+            channel = self.get_channel(board.channel_id) or await self.fetch_channel(board.channel_id)
+            if group.get("message_id"):
+                try:
+                    await channel.get_partial_message(group["message_id"]).edit(
+                        content=None, embed=embed)
+                    group["sig"] = sig
+                    return
+                except discord.NotFound:
+                    group["message_id"] = None
+            message = await channel.send(embed=embed,
+                                         allowed_mentions=discord.AllowedMentions.none())
+            group["message_id"] = message.id
+            group["sig"] = sig
+            self.save()
+        except discord.HTTPException:
+            print(sp.stamp() + "  Could not post or update a match detection message.")
+
+    async def delete_match(self, channel_id, group):
+        mid = group.get("message_id")
+        if not mid:
+            return
+        try:
+            channel = self.get_channel(channel_id) or await self.fetch_channel(channel_id)
+            await channel.get_partial_message(mid).delete()
+        except discord.HTTPException:
+            pass  # already gone, or no permission: not a problem
+
+    async def update_matches(self):
+        """Looks for two or more tracked players on a board who seem to be in the same match,
+        and keeps one message per group in that board's channel (edited as the group changes,
+        deleted when the match seems to be over)."""
+        if os.environ.get("MATCH_DETECTION", "").strip().lower() in ("0", "off", "false", "no"):
+            return
+        if self.waiting_for_ticket:
+            return  # statuses are stale while tracking is stopped
+        now = time.time()
+        changed = False
+        for cid in [c for c in self.matches if c not in self.boards]:
+            for group in self.matches.pop(cid):
+                await self.delete_match(cid, group)
+            changed = True
+        for board in list(self.boards.values()):
+            infos = {}
+            for pid in board.active_pids():
+                info = self.match_info(pid, now)
+                if info:
+                    infos[pid] = info
+            found = group_matches(infos)
+            old_groups = self.matches.get(board.channel_id, [])
+            unused = list(old_groups)
+            current = []
+            for members in found:
+                mset = set(members)
+                best, best_overlap = None, 0
+                for old in unused:
+                    overlap = len(mset & old["members"])
+                    if overlap > best_overlap:
+                        best, best_overlap = old, overlap
+                if best is not None:
+                    unused.remove(best)
+                    group = best
+                    group["members"] = mset
+                else:
+                    group = {"members": mset, "since": now, "message_id": None, "sig": None}
+                starts = [infos[pid]["start"] for pid in members if infos[pid]["start"]]
+                if starts:
+                    group["since"] = min(starts)
+                current.append(group)
+                await self.post_match(board, group, now)
+            for old in unused:
+                await self.delete_match(board.channel_id, old)
+                changed = True
+            if current or board.channel_id in self.matches:
+                self.matches[board.channel_id] = current
+        if changed:
+            self.save()
+
+    @staticmethod
+    def board_is_tidy(board):
+        """True when a board's messages are in order and were posted close together (Discord
+        only stacks messages without gaps when they come from the same sender within minutes).
+        A message ID encodes its time, so this needs no request to Discord."""
+        ids = board.message_ids
+        if len(ids) < 2:
+            return True
+        if ids != sorted(ids):
+            return False
+        return (ids[-1] - ids[0]) >> 22 < 5 * 60 * 1000   # under 5 minutes apart
+
+    async def delete_board_messages(self, channel, board):
+        """Deletes every message of a board (the board is then re-posted from page 1)."""
+        for mid in list(board.message_ids):
+            try:
+                await channel.get_partial_message(mid).delete()
+            except discord.HTTPException:
+                pass  # already gone, or no permission: not a problem
+        board.message_ids = []
+        board.render_sigs = {}
+        self.save()
 
     async def render_board(self, board, stopped="", force=False):
-        """Edits one board's message, only when something on it changed. If the message was
-        deleted, posts a fresh one in the same channel."""
-        sig = (stopped, self.stats_note, tuple((pid, p["name"], self.status_for(pid)["status"],
-                               int(self.status_for(pid)["since"]), len(p["notify"]),
-                               stats_text(self.stats.get(pid)))
-                              for pid, p in board.players.items()))
-        if sig == board.render_sig and not force:
-            return
-        text, png = await self.message_parts(board, stopped)
-
-        def files():
-            return [discord.File(io.BytesIO(png), filename="status.png")] if png else []
-
-        cid, mid = board.channel_id, board.message_id
+        """Brings every message of one board up to date, editing only the ones that changed.
+        Posts a new message when there are more pages than messages, deletes spare messages
+        when there are fewer, and re-posts a message somebody deleted."""
+        pages = board.pages()
+        locked = board.locked_pids()
+        cid = board.channel_id
+        no_mentions = discord.AllowedMentions.none()
         try:
             channel = self.get_channel(cid) or await self.fetch_channel(cid)
-            await channel.get_partial_message(mid).edit(content=text, attachments=files(),
-                                                        embeds=[], view=self.make_view(board))
-            board.render_sig = sig
         except discord.NotFound:
-            try:
-                channel = self.get_channel(cid) or await self.fetch_channel(cid)
-                message = await channel.send(content=text, files=files(), view=self.make_view(board))
-                board.message_id = message.id
-                board.render_sig = sig
+            print(sp.stamp() + "  A status channel is gone. Removing that board; "
+                  "use /track in a channel to post a new one.")
+            if self.boards.get(cid) is board:
+                del self.boards[cid]
+                self.prune_status()
                 self.save()
-                print(sp.stamp() + "  A status message was deleted, so a new one was posted.")
-            except discord.HTTPException:
-                print(sp.stamp() + "  A status message or its channel is gone. Removing that board; "
-                      "use /track in the channel to post a new one.")
-                if self.boards.get(cid) is board:
-                    del self.boards[cid]
-                    self.prune_status()
-                    self.save()
-        except discord.Forbidden:
-            print(sp.stamp() + "  No permission to edit a status message.")
+            return
         except discord.HTTPException as e:
-            print(sp.stamp() + "  Could not update a status message (HTTP " + str(e.status) + ").")
+            print(sp.stamp() + "  Could not reach a status channel (HTTP " + str(e.status) + ").")
+            return
+
+        # Keep a board's messages together and in order, so Discord stacks them with no gaps.
+        # If a page was added later, one was re-posted on its own, or they are out of order,
+        # delete them all and post the whole board again in one go.
+        if board.message_ids and (len(board.message_ids) < len(pages)
+                                  or not self.board_is_tidy(board)):
+            await self.delete_board_messages(channel, board)
+            print(sp.stamp() + "  Re-posting a status board so its messages sit together.")
+
+        # Fewer pages than messages (someone was untracked): delete the spare messages.
+        while len(board.message_ids) > len(pages):
+            mid = board.message_ids.pop()
+            board.render_sigs.pop(len(board.message_ids), None)
+            try:
+                await channel.get_partial_message(mid).delete()
+            except discord.HTTPException:
+                pass  # already gone, or no permission: not a problem
+            self.save()
+
+        for index, page in enumerate(pages):
+            sig = (stopped, len(pages), board.limit if locked else None,
+                   tuple((pid, p["name"], self.status_for(pid)["status"],
+                          int(self.status_for(pid)["since"]), len(p["notify"]), pid in locked)
+                         for pid, p in page))
+            have = index < len(board.message_ids)
+            if have and board.render_sigs.get(index) == sig and not force:
+                continue
+            text, png = await self.message_parts(board, index, stopped)
+
+            def files():
+                return [discord.File(io.BytesIO(png), filename="status.png")] if png else []
+
+            view = self.make_view(board, index)
+            try:
+                if have:
+                    try:
+                        await channel.get_partial_message(board.message_ids[index]).edit(
+                            content=text, attachments=files(), embeds=[], view=view,
+                            allowed_mentions=no_mentions)
+                    except discord.NotFound:
+                        # Somebody deleted a status message: re-post the whole board in order.
+                        await self.delete_board_messages(channel, board)
+                        print(sp.stamp() + "  A status message was deleted, so the board is re-posted.")
+                        await self.render_board(board, stopped=stopped, force=True)
+                        return
+                else:
+                    message = await channel.send(content=text, files=files(), view=view,
+                                                 allowed_mentions=no_mentions)
+                    board.message_ids.append(message.id)
+                    self.save()
+                    print(sp.stamp() + "  Posted an extra status message (page " + str(index + 1) + ").")
+                board.render_sigs[index] = sig
+            except discord.Forbidden:
+                print(sp.stamp() + "  No permission to post or edit a status message.")
+                if not have:
+                    break
+            except discord.HTTPException as e:
+                print(sp.stamp() + "  Could not update a status message (HTTP " + str(e.status) + ").")
+                if not have:
+                    break
 
     async def render_all(self, stopped=None, force=False):
         """Refreshes every board (each one only if it changed)."""
@@ -1086,6 +1334,15 @@ class SiegeBot(discord.Client):
             stopped = self.stopped_text()
         for board in list(self.boards.values()):
             await self.render_board(board, stopped=stopped, force=force)
+
+    async def render_and_matches(self):
+        """Redraws the boards and the match messages. Runs in the background so Discord's
+        rate limits never hold up the Ubisoft polling."""
+        try:
+            await self.render_all()
+            await self.update_matches()
+        except Exception as e:
+            print(sp.stamp() + "  Board update failed (" + type(e).__name__ + ").")
 
     # ---------- ticket.txt ----------
     def ticket_file_mtime(self):
@@ -1152,8 +1409,8 @@ class SiegeBot(discord.Client):
         mentions = (discord.AllowedMentions(users=[discord.Object(id=int(user_id))])
                     if user_id.isdigit() else discord.AllowedMentions.none())
         if self.can_auto_login():
-            tail = (" Tracking is paused; the bot will try the automatic renewal again by itself. "
-                    "You can also paste a fresh ticket with **/ticket**.")
+            tail = (" Tracking is paused; the bot will try the automatic login again by itself. "
+                    "If it keeps failing, check UBI_EMAIL / UBI_PASSWORD.")
         else:
             if user_id.isdigit():
                 tail = (" Tracking is paused until you put in a new one: use the **/ticket** "
@@ -1208,8 +1465,7 @@ class SiegeBot(discord.Client):
     async def auto_login(self):
         """Gets a fresh ticket: first with the remember-me ticket (if there is one), then with
         email + password. Returns True if self.ubi now holds a fresh ticket.
-        Never starts a login less than RELOGIN_GAP seconds after the previous one.
-        If Ubisoft's filter answers (403 / HTML), everything automatic is switched off for good."""
+        Never starts a login less than RELOGIN_GAP seconds after the previous one."""
         if not self.can_auto_login():
             return False
         if time.time() - self.last_login < RELOGIN_GAP:
@@ -1229,7 +1485,7 @@ class SiegeBot(discord.Client):
                 problem = e
                 auth = session_id = None
                 print(sp.stamp() + "  Remember-me renewal failed: " + e.message)
-        if auth is None and self.has_credentials() and not (problem and problem.blocked):
+        if auth is None and self.has_credentials():
             try:
                 auth, session_id, rm = await asyncio.to_thread(
                     ubi_login, self.email, self.password, app_id)
@@ -1243,10 +1499,7 @@ class SiegeBot(discord.Client):
             e = problem or LoginProblem("No login method available.")
             print(sp.stamp() + "  Automatic login failed: " + e.message)
             self.login_error = e.message
-            if e.blocked:
-                self.login_disabled = True   # the filter will not change its mind: stop for good
-                print(sp.stamp() + "  Automatic renewal switched off (blocked by Ubisoft's filter).")
-            elif e.refused:
+            if e.refused:
                 self.register_login_failure(e.message)
             else:
                 # Only a network/Ubisoft-busy problem: try again sooner, and do not count it.
@@ -1255,8 +1508,6 @@ class SiegeBot(discord.Client):
         self.ubi = (auth, session_id, app_id)
         self.login_ok_at = time.time()
         self.login_error = ""
-        self.login_failures = 0
-        self.reset_stats_credentials()
         print(sp.stamp() + "  Got a fresh ticket automatically.")
         return True
 
@@ -1264,12 +1515,11 @@ class SiegeBot(discord.Client):
         """The 'Tracking stopped' text after Ubisoft refuses a ticket. When automatic login is set
         up, it also says what went wrong with the login, so you do not need the server logs."""
         text = "Ubisoft refused the ticket (401/403). It may have expired."
-        if self.has_credentials() and self.login_error:
-            text += " Automatic login problem: " + self.login_error
-        elif self.has_credentials() and self.login_disabled:
-            text += " Automatic login is switched off."
-        if self.has_credentials() and self.login_disabled and self.login_error:
-            text += " Automatic login problem: " + self.login_error
+        if self.can_auto_login() or self.has_credentials():
+            if self.login_error:
+                text += " Automatic login problem: " + self.login_error
+            elif self.login_disabled:
+                text += " Automatic login is switched off."
         return text
 
     # ---------- the Ubisoft polling ----------
@@ -1288,10 +1538,6 @@ class SiegeBot(discord.Client):
         """Called when a working ticket is back (from a login or from ticket.txt)."""
         self.waiting_for_ticket = False
         self.stopped_reason = ""
-        self.stats_off_until = 0.0     # a new ticket gets one fresh try at the rank route
-        self.reset_stats_credentials()
-        if self.stats_wake is not None:
-            self.stats_wake.set()
         print(sp.stamp() + "  " + message)
         await self.render_all()
         await self.resolve_alert()
@@ -1321,202 +1567,19 @@ class SiegeBot(discord.Client):
         self.ubi = (auth, session_id, app_id)
         self.ticket_mtime = self.ticket_file_mtime()
         self.login_ok_at = 0.0
-        self.reset_stats_credentials()
         if self.waiting_for_ticket:
             await self.resume("New ticket pasted with /ticket. Resuming.")
         else:
             print(sp.stamp() + "  New ticket pasted with /ticket. Using it from the next round.")
             self.wake.set()
-            self.stats_off_until = 0.0
-            self.stats_wake.set()
         return "Saved. The bot is using the new ticket now."
-
-    # ---------- K/D and W/L ----------
-    def reset_stats_credentials(self):
-        """A new main ticket arrived: forget the exchanged one and allow exchanging again.
-        (exchange_blocked is NOT reset: if Ubisoft's filter answered, a new ticket will not help.)"""
-        self.stats_cred = None
-        self.last_exchange = 0.0
-        self.exchange_failures = 0
-        self.exchange_disabled = False
-
-    async def stats_credentials(self):
-        """Returns (auth, session_id, app_id) to use for the rank route, or None when there is
-        nothing usable right now (a note is set and the next try is scheduled).
-
-        The rank route wants a ticket made for the main-auth app. If the current ticket already is
-        one, it is used as it is. Otherwise it is exchanged once and the result is reused until
-        shortly before it runs out. The exchanged ticket lives in memory only."""
-        auth, session_id, app_id = self.ubi
-        if app_id == MAIN_AUTH_APP_ID:
-            return self.ubi
-        now = time.time()
-        cred = self.stats_cred
-        if (cred and cred["from"] == auth and now < cred["expires"] - EXCHANGE_REFRESH_MARGIN):
-            return cred["auth"], cred["sid"], MAIN_AUTH_APP_ID
-        if self.exchange_blocked:
-            self.stats_off_until = now + 86400
-            return None
-        if self.exchange_disabled:
-            self.stats_off_until = now + STATS_BACKOFF
-            return None
-        if now - self.last_exchange < EXCHANGE_MIN_GAP:
-            self.stats_off_until = self.last_exchange + EXCHANGE_MIN_GAP
-            return None
-        self.last_exchange = now
-        try:
-            new_auth, new_sid, expires = await asyncio.to_thread(
-                exchange_ticket, auth, session_id, MAIN_AUTH_APP_ID)
-        except ExchangeProblem as e:
-            if e.blocked:
-                self.exchange_blocked = True
-                self.stats_off_until = now + 86400
-                self.stats_note = (e.message + " Ranks cannot be shown from this server. "
-                                   "(Presence tracking is not affected.)")
-                print(sp.stamp() + "  " + e.message + " The bot will not try the exchange again "
-                      "until it is restarted. Presence tracking is not affected.")
-            else:
-                self.exchange_failures += 1
-                if self.exchange_failures >= MAX_EXCHANGE_FAILURES:
-                    self.exchange_disabled = True
-                self.stats_off_until = now + STATS_BACKOFF
-                self.stats_note = e.message[:200]
-                print(sp.stamp() + "  " + e.message + " (attempt " + str(self.exchange_failures)
-                      + " of " + str(MAX_EXCHANGE_FAILURES) + ").")
-            return None
-        except sp.RetryLater as e:
-            self.stats_off_until = now + (e.wait or 120)
-            self.stats_note = "Ubisoft was busy; will try the ticket exchange again shortly."
-            print(sp.stamp() + "  Ubisoft is busy; trying the ticket exchange again later.")
-            return None
-        self.exchange_failures = 0
-        life = (expires - now) if expires > now else EXCHANGED_DEFAULT_LIFE
-        self.stats_cred = {"from": auth, "auth": new_auth, "sid": new_sid, "obtained": now,
-                           "expires": now + life}
-        print(sp.stamp() + "  Got a ticket for the rank route (good for about "
-              + str(int(life // 60)) + " minutes).")
-        return new_auth, new_sid, MAIN_AUTH_APP_ID
-
-    async def refresh_stats(self):
-        """One pass: asks for the stats of every tracked player that is due, a few at a time."""
-        now = time.time()
-        due = [pid for pid in self.all_pids()
-               if now - self.stats_checked.get(pid, 0.0) >= STATS_REFRESH - 5]
-        any_found = False
-        for start in range(0, len(due), STATS_CHUNK):
-            chunk = due[start:start + STATS_CHUNK]
-            gap = MIN_GAP - (time.time() - self.stats_last_request)
-            if gap > 0:
-                await asyncio.sleep(gap)
-            if self.waiting_for_ticket or self.ubi is None:
-                return
-            self.stats_last_request = time.time()
-            creds = await self.stats_credentials()
-            if creds is None:
-                await self.render_all()
-                return
-            auth, session_id, app_id = creds
-            try:
-                payload = await asyncio.to_thread(fetch_season_stats, chunk, auth, session_id, app_id)
-            except StatsRefused as e:
-                cred = self.stats_cred
-                if (cred and str(e).startswith("HTTP 401") and cred["auth"] == auth
-                        and time.time() - cred["obtained"] >= 120):
-                    # The exchanged ticket worked for a while and has probably just run out:
-                    # drop it and get a fresh one on the next round.
-                    self.stats_cred = None
-                    self.stats_off_until = time.time() + EXCHANGE_MIN_GAP
-                    self.stats_note = "the ticket for the rank route ran out; getting a new one shortly."
-                    print(sp.stamp() + "  The ticket for the rank route ran out. Getting a new one soon.")
-                    await self.render_all()
-                    return
-                self.stats_off_until = time.time() + STATS_BACKOFF
-                self.stats_note = ("Ubisoft refused the rank route (" + str(e)[:100].strip()
-                                   + "). Trying again in " + str(STATS_BACKOFF // 60) + " min.")
-                print(sp.stamp() + "  Ubisoft refused the rank/stats route (" + str(e)[:120]
-                      + "). Stats are off for " + str(STATS_BACKOFF // 60) + " minutes; presence "
-                      "tracking is not affected.")
-                await self.render_all()
-                return
-            except sp.RetryLater as e:
-                self.stats_off_until = time.time() + (e.wait or 120)
-                self.stats_note = "Ubisoft was busy; will try again shortly."
-                print(sp.stamp() + "  Ubisoft is busy; trying the stats again later.")
-                await self.render_all()
-                return
-            found = season_stats_for(payload, chunk)
-            any_found = any_found or bool(found)
-            for pid in chunk:
-                self.stats_checked[pid] = time.time()
-                if pid in found:
-                    self.stats[pid] = found[pid]
-                else:
-                    self.stats.pop(pid, None)   # nothing came back (stats hidden, or unknown shape)
-            if chunk and not found:
-                print(sp.stamp() + "  The rank route answered but no stats could be read for "
-                      + str(len(chunk)) + " player(s). Stats may be hidden, or the reply has a "
-                      "shape the bot does not know.")
-        if due:
-            self.stats_note = "" if any_found else (
-                "the rank route answered, but no stats could be read (hidden, or an unknown "
-                "reply shape).")
-        await self.render_all()
-
-    async def stats_loop(self):
-        """Background task: refreshes K/D and W/L every STATS_REFRESH seconds, and soon after a
-        new player is tracked or a new ticket arrives. A failure here never stops presence."""
-        await self.wait_until_ready()
-        await asyncio.sleep(15)       # let the first presence round go first
-        while True:
-            try:
-                if (not self.waiting_for_ticket and self.ubi is not None
-                        and time.time() >= self.stats_off_until):
-                    await self.refresh_stats()
-            except Exception as e:     # never let stats take the bot down
-                print(sp.stamp() + "  Stats update failed (" + type(e).__name__ + "). Will retry.")
-            try:
-                await asyncio.wait_for(self.stats_wake.wait(), timeout=STATS_REFRESH)
-            except asyncio.TimeoutError:
-                pass
-            self.stats_wake.clear()
-
-    async def reminder_loop(self):
-        """Pings the owner once per ticket, about 2.5 hours after the bot first saw it (tickets
-        last roughly 3 hours; this is a guess from a blog, not a documented number). Only a
-        reminder: nothing is renewed automatically."""
-        await self.wait_until_ready()
-        seen, since, warned = None, time.time(), False
-        while True:
-            await asyncio.sleep(60)
-            current = self.ubi[0] if self.ubi else None
-            if current != seen:
-                seen, since, warned = current, time.time(), False
-                continue
-            if (warned or current is None or self.waiting_for_ticket or not self.boards
-                    or self.can_auto_login()):
-                continue
-            if time.time() - since < TICKET_REMIND_AFTER:
-                continue
-            warned = True
-            owner = os.environ.get("ALERT_USER_ID", "").strip()
-            if not owner.isdigit():
-                continue
-            try:
-                first = next(iter(self.boards.values()))
-                channel = self.get_channel(first.channel_id) or await self.fetch_channel(first.channel_id)
-                await channel.send("<@" + owner + "> \u23F0 The ticket is about 2.5 hours old and may "
-                                   "run out soon. Paste a fresh one with **/ticket**.",
-                                   allowed_mentions=discord.AllowedMentions(
-                                       users=[discord.Object(id=int(owner))]))
-            except discord.HTTPException:
-                pass
 
     async def poll_loop(self):
         await self.wait_until_ready()
         wait_next = 1
         fail_wait = self.poll
         if self.ubi is None and self.can_auto_login():
-            # No usable ticket in ticket.txt: get one by logging in.
+            # No usable ticket in ticket.txt: get one by renewing or logging in.
             if not await self.auto_login():
                 await self.stop_all("Automatic login failed: "
                                     + (self.login_error or "unknown problem"))
@@ -1544,7 +1607,7 @@ class SiegeBot(discord.Client):
                     await self.resume("New ticket found in ticket.txt. Resuming.")
 
             wait_next = self.poll
-            ids = self.all_pids()      # every player on every board, each one once
+            ids = self.all_pids()      # every active player on every board, each one once
             if not ids or self.ubi is None:
                 continue
             gap = MIN_GAP - (time.time() - self.last_request)
@@ -1555,15 +1618,11 @@ class SiegeBot(discord.Client):
             ids = self.all_pids()      # the boards may have changed while waiting
             if not ids:
                 continue
-            # Renew the ticket before it expires. The clock starts when the bot first sees a ticket
-            # (a pasted one counts as new), so a fresh paste is not renewed straight away.
-            if self.ubi and self.ubi[0] != self.renew_seen:
-                self.renew_seen, self.renew_base = self.ubi[0], time.time()
-            if (self.can_auto_login() and self.ubi
-                    and time.time() - max(self.renew_base, self.last_login) > RENEW_EVERY):
+            for pid in ids:
+                self.ensure_status(pid)   # a player who was just unlocked needs a status entry
+            # Renew the ticket before it expires, so it never runs out in the middle of a round.
+            if (self.can_auto_login() and time.time() - max(self.login_ok_at, self.last_login) > RENEW_EVERY):
                 await self.auto_login()
-                if not self.ubi:
-                    continue
             auth, session_id, app_id = self.ubi
             try:
                 payload = await asyncio.to_thread(sp.fetch_query, ids, auth, session_id, app_id,
@@ -1600,27 +1659,62 @@ class SiegeBot(discord.Client):
                       + "). Will try again next round.")
                 continue
 
+            # DEBUG: log the raw presence data whenever it changes for the players in DEBUG_PLAYER
+            debug_names = {n.strip().lower() for n in os.environ.get("DEBUG_PLAYER", "").split(",") if n.strip()}
+            if debug_names:
+                for pid in ids:
+                    pname = self.name_for(pid)
+                    if pname.lower() not in debug_names:
+                        continue
+                    user = sp.find_user(payload, pid)
+                    raw = json.dumps(user, sort_keys=True) if user else "NO USER IN REPLY"
+                    if raw != self.debug_last.get(pid):
+                        self.debug_last[pid] = raw
+                        print(sp.stamp() + "  RAW " + pname + ": " + raw[:2000])
+
             now = time.time()
-            started_queue = []
+            pings = []   # (profile id, "queue" or "left")
             for pid in ids:
                 st = self.presence.get(pid)
                 if st is None:
                     continue  # removed while the request was running
                 status = sp.describe_state(sp.pick_status(payload, pid, sp.SIEGE_SPACE_IDS))
                 if status != st["status"]:
-                    if (st["status"] is not None and classify(status) == "queue"
-                            and classify(st["status"]) != "queue"):
-                        started_queue.append(pid)
+                    new_kind = classify(status)
+                    # Unknown/waiting never counts as a real state, so a brief "unknown"
+                    # between a match and the menu does not hide the ping.
+                    if new_kind not in ("unknown", "wait"):
+                        prev_kind = st.get("last_kind")
+                        if prev_kind is not None:
+                            if new_kind == "queue" and prev_kind != "queue":
+                                pings.append((pid, "queue"))
+                            elif prev_kind == "match" and new_kind == "lobby":
+                                pings.append((pid, "left"))
+                        if new_kind == "match":
+                            st["match_text"] = status
+                            if prev_kind != "match":
+                                # None = already in a match when the bot first saw them
+                                st["match_started"] = now if prev_kind is not None else None
+                        else:
+                            st["match_started"] = None
+                        st["last_kind"] = new_kind
                     st["status"] = status
                     st["since"] = now
                     print(sp.stamp() + "  " + self.name_for(pid) + ": " + status)
                 st["checked"] = now
-            await self.render_all()
-            for pid in started_queue:
+            # Pick up name changes: one player is rechecked every NAME_CHECK_GAP seconds.
+            if time.time() - self.last_name_check >= NAME_CHECK_GAP:
+                self.last_name_check = time.time()
+                await self.refresh_one_name()
+                self.last_request = time.time()
+            # Redraw the boards in the background so Discord rate limits cannot stall polling.
+            if not self.render_task or self.render_task.done():
+                self.render_task = asyncio.create_task(self.render_and_matches())
+            for pid, kind in pings:
                 for board in list(self.boards.values()):
                     entry = board.players.get(pid)
-                    if entry:
-                        await self.notify_queue(board, entry)
+                    if entry and pid not in board.locked_pids():
+                        await self.notify_ping(board, entry, kind)
 
 
 client = SiegeBot()
@@ -1654,6 +1748,26 @@ async def track(interaction: discord.Interaction, player: str, name: Optional[st
 
     await interaction.response.defer(ephemeral=True)
 
+    channel_id = interaction.channel.id
+    user_is_owner = client.is_owner(interaction.user.id)
+
+    # Slot limit: checked first, so a full channel is told so before any Ubisoft lookup.
+    board = client.boards.get(channel_id)
+    if board is not None:
+        if board.owner_id is None and not user_is_owner:
+            board.owner_id = interaction.user.id     # first person to use /track here owns it
+            client.save()
+        await client.sync_board_limit(board, interaction.user)
+        limit = board.limit
+    elif limits_enabled() and not user_is_owner:
+        limit = limit_from_roles({role.id for role in getattr(interaction.user, "roles", [])})
+    else:
+        limit = None
+    used = len(board.players) if board else 0
+    if limit is not None and used >= limit:
+        await interaction.followup.send(slot_notice(used, limit), ephemeral=True)
+        return
+
     if pid is None:
         # Not a profile ID, so treat it as a username and try to look it up.
         if not text or client.ubi is None:
@@ -1681,16 +1795,15 @@ async def track(interaction: discord.Interaction, player: str, name: Optional[st
             return
         pid, looked_up_name = found
 
-    channel_id = interaction.channel.id
     board = client.boards.get(channel_id)
     if board and pid in board.players:
         await interaction.followup.send("That player is already tracked in this channel.",
                                         ephemeral=True)
         return
-    if board and len(board.players) >= MAX_BUTTONS:
+    if board and len(board.players) >= MAX_PLAYERS:
         await interaction.followup.send(
-            "This channel's status message is full (" + str(MAX_BUTTONS) + " players, the most "
-            "Discord allows buttons for). Use another channel for more.", ephemeral=True)
+            "This channel's status board is full (" + str(MAX_PLAYERS) + " players, " + str(MAX_PAGES)
+            + " messages of " + str(PAGE_SIZE) + "). Use another channel for more.", ephemeral=True)
         return
 
     display = (name or "").strip()[:40] or looked_up_name[:40]
@@ -1710,28 +1823,31 @@ async def track(interaction: discord.Interaction, player: str, name: Optional[st
             pass  # not fatal here: fall through to the "Player xxxxxxxx" fallback below
     display = display or ("Player " + pid[:8])
     client.ensure_status(pid)
-    entry = {"name": display, "notify": set()}
+    # "custom" = you typed the name yourself, so it is never replaced by the automatic name updates.
+    entry = {"name": display, "notify": set(), "custom": bool((name or "").strip())}
 
     if board is None:
         # First player in this channel: post this channel's own status message.
-        new_board = Board(channel_id, 0)
+        new_board = Board(channel_id)
+        new_board.owner_id = interaction.user.id
+        new_board.limit = limit
         new_board.players[pid] = entry
         try:
-            msg_text, png = await client.message_parts(new_board)
+            msg_text, png = await client.message_parts(new_board, 0)
             message = await interaction.channel.send(
-                content=msg_text, view=client.make_view(new_board),
-                files=[discord.File(io.BytesIO(png), filename="status.png")] if png else [])
+                content=msg_text, view=client.make_view(new_board, 0),
+                files=[discord.File(io.BytesIO(png), filename="status.png")] if png else [],
+                allowed_mentions=discord.AllowedMentions.none())
         except discord.HTTPException:
             client.prune_status()
             await interaction.followup.send(
                 "I could not post here. Check that the bot has View Channel, Send Messages and "
                 "Attach Files in this channel.", ephemeral=True)
             return
-        new_board.message_id = message.id
+        new_board.message_ids = [message.id]
         client.boards[channel_id] = new_board
         client.save()
         client.wake.set()
-        client.stats_wake.set()
         await interaction.followup.send(
             "Tracking " + display + " in this channel. The status will update about every "
             + str(client.poll) + " seconds.", ephemeral=True)
@@ -1741,9 +1857,12 @@ async def track(interaction: discord.Interaction, player: str, name: Optional[st
     client.save()
     await client.render_board(board)
     client.wake.set()
-    client.stats_wake.set()
+    note = ""
+    if board.limit is not None:
+        note = " (" + str(min(len(board.players), board.limit)) + "/" + str(board.limit) + " slots used)"
     await interaction.followup.send(
-        "Added " + display + " to the status message in <#" + str(channel_id) + ">.", ephemeral=True)
+        "Added " + display + " to the status message in <#" + str(channel_id) + ">." + note,
+        ephemeral=True)
 
 
 def find_tracked(board, text):
@@ -1784,88 +1903,22 @@ async def untrack(interaction: discord.Interaction, player: str):
         del client.boards[board.channel_id]
         try:
             channel = client.get_channel(board.channel_id) or await client.fetch_channel(board.channel_id)
-            await channel.get_partial_message(board.message_id).delete()
+            for mid in board.message_ids:
+                try:
+                    await channel.get_partial_message(mid).delete()
+                except discord.HTTPException:
+                    pass  # already gone, or no permission: not a problem
         except discord.HTTPException:
-            pass  # already gone, or no permission: not a problem
+            pass  # channel gone: not a problem
         client.prune_status()
         client.save()
     else:
         client.prune_status()
         client.save()
         await client.render_board(board)
+        client.wake.set()      # a locked player may have just been unlocked
     await interaction.response.send_message("Stopped tracking " + entry["name"] + " in this channel.",
                                             ephemeral=True)
-
-
-last_match_call = 0.0
-
-
-@client.tree.command(name="match", description="EXPERIMENTAL: try to see who is in the current match")
-@app_commands.describe(player="A player tracked in this channel, or a profile ID")
-@app_commands.autocomplete(player=tracked_name_choices)
-@app_commands.default_permissions(manage_guild=True)
-@app_commands.guild_only()
-async def match(interaction: discord.Interaction, player: str):
-    global last_match_call
-    if client.waiting_for_ticket or client.ubi is None:
-        await interaction.response.send_message(
-            "No working ticket right now. " + (client.stopped_reason or ""), ephemeral=True)
-        return
-    pid = find_tracked(client.boards.get(interaction.channel_id), player)
-    if not pid:
-        try:
-            pid = str(uuid.UUID(player.strip()))
-        except ValueError:
-            await interaction.response.send_message(
-                "That's not a name tracked in this channel or a profile ID.", ephemeral=True)
-            return
-    now = time.time()
-    if now - last_match_call < MIN_GAP:
-        await interaction.response.send_message(
-            "Please wait a few seconds before trying /match again.", ephemeral=True)
-        return
-    last_match_call = now
-
-    await interaction.response.defer(ephemeral=True)
-    auth, session_id, app_id = client.ubi
-    try:
-        payload = await asyncio.to_thread(sp.fetch_match_state, pid, auth, session_id, app_id)
-    except sp.AuthError:
-        await interaction.followup.send(
-            "Ubisoft refused this route (401/403). This may not be allowed with a browser "
-            "ticket, separately from the regular tracking, which still works.", ephemeral=True)
-        return
-    except sp.RetryLater:
-        await interaction.followup.send("Ubisoft is busy right now. Try again shortly.",
-                                        ephemeral=True)
-        return
-    except RuntimeError as e:
-        await interaction.followup.send("Unexpected reply from Ubisoft: " + str(e)[:200],
-                                        ephemeral=True)
-        return
-
-    guesses = sp.guess_match_players(payload)
-    lines = ["**EXPERIMENTAL** -- the shape of this reply is not documented, so this is a best "
-             "guess, not a confirmed roster."]
-    if guesses:
-        seen = set()
-        for gname, pid_found in guesses:
-            if pid_found in seen:
-                continue
-            seen.add(pid_found)
-            lines.append("- " + gname)
-    else:
-        lines.append("No player names were recognized in the reply (may still be in there "
-                     "under different field names -- see the attached file).")
-
-    path = os.path.join(FOLDER, "match_state_" + pid[:8] + ".json")
-    try:
-        with open(path, "w", encoding="utf-8") as f:
-            json.dump(payload, f, indent=2)
-        await interaction.followup.send("\n".join(lines)[:1900],
-                                        file=discord.File(path), ephemeral=True)
-    except OSError:
-        await interaction.followup.send("\n".join(lines)[:1900], ephemeral=True)
 
 
 @client.tree.command(name="tracking", description="List the players tracked in this channel")
@@ -1877,11 +1930,213 @@ async def tracking(interaction: discord.Interaction):
         await interaction.response.send_message("Nothing is being tracked in this channel.",
                                                 ephemeral=True)
         return
-    text = "\n".join(p["name"] for p in board.players.values())
-    text += "\n\nShown in one message in <#" + str(board.channel_id) + ">."
+    await interaction.response.defer(ephemeral=True)
+    await client.sync_board_limit(board, interaction.user)
+    locked = board.locked_pids()
+    text = "\n".join(("\U0001F512 " if pid in locked else "") + p["name"]
+                     for pid, p in board.players.items())
+    if board.limit is not None:
+        text += ("\n\n" + str(min(len(board.players), board.limit)) + "/" + str(board.limit)
+                 + " slots used")
+        notice = slot_notice(len(board.players), board.limit)
+        if notice:
+            text += "\n" + notice
+    text += "\n\nShown in <#" + str(board.channel_id) + ">."
     if client.stopped_reason:
         text += "\n\nTracking is stopped: " + client.stopped_reason
-    await interaction.response.send_message(text[:1900], ephemeral=True)
+    await interaction.followup.send(text[:1900], ephemeral=True)
+
+
+@client.tree.command(name="slotrefresh",
+                     description="Owner only: delete and re-post this channel's status board")
+@app_commands.default_permissions(manage_guild=True)
+@app_commands.guild_only()
+async def slotrefresh(interaction: discord.Interaction):
+    if not client.is_owner(interaction.user.id):
+        await interaction.response.send_message("Only the bot owner can use this.", ephemeral=True)
+        return
+    board = client.boards.get(interaction.channel_id)
+    if board is None:
+        await interaction.response.send_message("Nothing is tracked in this channel.",
+                                                ephemeral=True)
+        return
+    await interaction.response.defer(ephemeral=True)
+    try:
+        channel = client.get_channel(board.channel_id) or await client.fetch_channel(board.channel_id)
+    except discord.HTTPException:
+        await interaction.followup.send("I could not reach this channel.", ephemeral=True)
+        return
+    board.limit = await client.limit_for_owner(board)     # re-check locked / unlocked players
+    await client.delete_board_messages(channel, board)    # remove every remaining message
+    await client.render_board(board, stopped=client.stopped_text(), force=True)  # post fresh
+    client.wake.set()
+    await interaction.followup.send("Refreshed. The board was deleted and posted again.",
+                                    ephemeral=True)
+
+
+@client.tree.command(name="help", description="See your slots and the commands you can use")
+@app_commands.guild_only()
+async def help_command(interaction: discord.Interaction):
+    user = interaction.user
+    is_owner = client.is_owner(user.id)
+    lines = []
+
+    # ---- slots, based on the roles of the person who typed /help ----
+    if is_owner:
+        lines.append("You are the bot owner, so you have **no slot limit** "
+                     "(the board maximum is " + str(MAX_PLAYERS) + " players per channel).")
+    elif not limits_enabled():
+        lines.append("There are no slot limits right now. Each channel can track up to "
+                     + str(MAX_PLAYERS) + " players.")
+    else:
+        limit = limit_from_roles({r.id for r in getattr(user, "roles", [])})
+        if limit is None:
+            lines.append("You have **no slot limit** (the board maximum is "
+                         + str(MAX_PLAYERS) + " players per channel).")
+        else:
+            lines.append("You have **" + str(limit) + " slots**, which means you can only have "
+                         + str(limit) + " people tracked in a channel you own. "
+                         "If you need more, " + upgrade_text())
+
+    # ---- commands everyone can use ----
+    lines.append("")
+    lines.append("**Commands**")
+    lines.append("**/track** `player` `[name]`: start tracking a player (Ubisoft username or profile ID) in this channel.")
+    lines.append("**/untrack** `player`: stop tracking a player here and free up a slot.")
+    lines.append("**/tracking**: list who is tracked in this channel and how many slots are used.")
+    lines.append("**/help**: show this message.")
+    lines.append("")
+    lines.append("Press a player's \U0001F514 button on the board to get pinged when they get out "
+                 "of a game or start queuing. Press it again to turn it off.")
+
+    # ---- owner-only commands, only shown to the owner ----
+    if is_owner:
+        lines.append("")
+        lines.append("**Owner commands**")
+        lines.append("**/setslotlimit** `role` `user` `[channel]`: set who a channel belongs to and give them a slot role.")
+        lines.append("**/setup**: create the 5/10/15/20 Slots roles and link them.")
+        lines.append("**/ticket**: paste a fresh Ubisoft ticket.")
+        lines.append("**/slotrefresh**: delete and re-post this channel's board.")
+
+    await interaction.response.send_message("\n".join(lines)[:1900], ephemeral=True)
+
+
+@client.tree.command(name="setslotlimit",
+                     description="Owner only: set who a channel belongs to and give them a slot role")
+@app_commands.describe(role="The slot role to give them (5 / 10 / 15 / 20 Slots)",
+                       user="The person this channel belongs to",
+                       channel="The channel (leave blank for this one)")
+@app_commands.default_permissions(manage_guild=True)
+@app_commands.guild_only()
+async def setslotlimit(interaction: discord.Interaction, role: discord.Role,
+                       user: discord.Member, channel: Optional[discord.TextChannel] = None):
+    if not client.is_owner(interaction.user.id):
+        await interaction.response.send_message("Only the bot owner can use this.", ephemeral=True)
+        return
+    roles = slot_role_map()
+    bypass = role.id == bypass_role_id()
+    slots = roles.get(role.id)
+    if slots is None and not bypass:
+        await interaction.response.send_message(
+            "That is not one of the slot roles. Run **/setup** first, then pick the **5 / 10 / "
+            "15 / 20 Slots** role (or the Slot Bypass role).", ephemeral=True)
+        return
+    target = channel or interaction.channel
+    board = client.boards.get(target.id) if target else None
+    if board is None:
+        await interaction.response.send_message(
+            "Nothing is tracked in that channel yet, so there is nothing to limit.", ephemeral=True)
+        return
+    await interaction.response.defer(ephemeral=True)
+
+    # Give them exactly this slot role (remove their other slot roles, or the highest would win).
+    role_ok = True
+    try:
+        others = [r for r in user.roles
+                  if (r.id in roles or r.id == bypass_role_id()) and r.id != role.id]
+        if others:
+            await user.remove_roles(*others, reason="Slot role changed with /setslotlimit")
+        if role not in user.roles:
+            await user.add_roles(role, reason="Slot role set with /setslotlimit")
+    except discord.HTTPException:
+        role_ok = False
+
+    board.owner_id = user.id
+    client.save()
+    if role_ok:
+        board.limit = None if bypass else slots
+    else:
+        board.limit = limit_from_roles({r.id for r in user.roles})
+    await client.render_board(board, stopped=client.stopped_text())
+    client.wake.set()
+
+    total = len(board.players)
+    locked = len(board.locked_pids())
+    text = (user.display_name + " now owns <#" + str(target.id) + ">.\n")
+    if role_ok:
+        text += ("They have " + role.mention + ": **"
+                 + ("no slot limit" if bypass else str(slots) + " slots") + "**.")
+    else:
+        text += ("⚠️ I could not change their roles. The bot needs **Manage Roles** and its "
+                 "own role must sit ABOVE the slot roles (drag it up in Server Settings > Roles). "
+                 "Their limit is " + str(board.limit) + " for now, but it may go back to their "
+                 "real roles at the next check.")
+    text += "\n" + str(total) + " tracked, " + str(locked) + " locked."
+    await interaction.followup.send(text[:1900], ephemeral=True)
+
+
+@client.tree.command(name="setup",
+                     description="Owner only: create the slot roles (5/10/15/20) and link them to the bot")
+@app_commands.default_permissions(manage_guild=True)
+@app_commands.guild_only()
+async def setup_command(interaction: discord.Interaction):
+    if not client.is_owner(interaction.user.id):
+        await interaction.response.send_message(
+            "Only the bot owner can use this. (The owner is the Discord user ID in the "
+            "ALERT_USER_ID setting.)", ephemeral=True)
+        return
+    guild = interaction.guild
+    me = guild.me if guild else None
+    if me is None or not me.guild_permissions.manage_roles:
+        await interaction.response.send_message(
+            "I need the **Manage Roles** permission to create the roles. Give the bot that "
+            "permission (Server Settings > Roles), then run /setup again.", ephemeral=True)
+        return
+    await interaction.response.defer(ephemeral=True)
+    lines = []
+    for var, slots in SLOT_ROLE_VARS:
+        role, status = None, "found"
+        # 1) a role this command already made (or linked) for this tier
+        for rid, saved_slots in list(SAVED_SLOT_ROLES.items()):
+            if saved_slots == slots and guild.get_role(rid):
+                role = guild.get_role(rid)
+                break
+        # 2) a role in this server that is already called "5 Slots", "10 Slots", ...
+        if role is None:
+            wanted = str(slots) + " slots"
+            role = next((r for r in guild.roles if r.name.strip().lower() == wanted), None)
+        # 3) otherwise make it
+        if role is None:
+            try:
+                role = await guild.create_role(name=str(slots) + " Slots", mentionable=False,
+                                               reason="Siege tracker slot role (/setup)")
+                status = "created"
+            except discord.HTTPException:
+                lines.append("❌ " + str(slots) + " slots: I could not create the role.")
+                continue
+        SAVED_SLOT_ROLES[role.id] = slots
+        lines.append("✅ " + role.mention + " = " + str(slots) + " slots (" + status + ")")
+    client.save()
+    try:
+        if await client.refresh_limits():
+            await client.render_all()
+        client.wake.set()
+    except Exception as e:
+        print(sp.stamp() + "  Slot limit refresh after /setup failed (" + type(e).__name__ + ").")
+    text = ("**Slot roles are set up and linked.**\n" + "\n".join(lines)
+            + "\n\nGive these roles to your members to set their slots. Anyone without one gets "
+            + str(default_slots()) + " slots. Slot limits are now ON.")
+    await interaction.followup.send(text[:1900], ephemeral=True)
 
 
 class TicketModal(discord.ui.Modal, title="Paste a fresh Ubisoft ticket"):
@@ -1916,6 +2171,48 @@ async def ticket_command(interaction: discord.Interaction):
     await interaction.response.send_modal(TicketModal())
 
 
+@client.tree.command(name="match", description="Owner only: dump a player's match-state reply")
+@app_commands.describe(player="A tracked player's name, or a profile ID")
+@app_commands.autocomplete(player=tracked_name_choices)
+@app_commands.default_permissions(manage_guild=True)
+@app_commands.guild_only()
+async def match(interaction: discord.Interaction, player: str):
+    if not client.is_owner(interaction.user.id):
+        await interaction.response.send_message("Only the bot owner can use this.", ephemeral=True)
+        return
+    if client.waiting_for_ticket or client.ubi is None:
+        await interaction.response.send_message("No working ticket right now.", ephemeral=True)
+        return
+    pid = find_tracked(client.boards.get(interaction.channel_id), player)
+    if not pid:
+        try:
+            pid = str(uuid.UUID(player.strip()))
+        except ValueError:
+            await interaction.response.send_message(
+                "That's not a tracked name or a profile ID.", ephemeral=True)
+            return
+    await interaction.response.defer(ephemeral=True)
+    auth, session_id, app_id = client.ubi
+    try:
+        payload = await asyncio.to_thread(sp.fetch_match_state, pid, auth, session_id, app_id)
+    except sp.AuthError:
+        await interaction.followup.send(
+            "Ubisoft refused this route (401/403).", ephemeral=True)
+        return
+    except sp.RetryLater:
+        await interaction.followup.send("Ubisoft is busy right now. Try again shortly.",
+                                        ephemeral=True)
+        return
+    except RuntimeError as e:
+        await interaction.followup.send("Unexpected reply from Ubisoft: " + str(e)[:200],
+                                        ephemeral=True)
+        return
+    data = json.dumps(payload, indent=2).encode("utf-8")
+    await interaction.followup.send(
+        "Raw match-state reply attached.",
+        file=discord.File(io.BytesIO(data), filename="match_state.json"), ephemeral=True)
+
+
 def main():
     token = os.environ.get("DISCORD_BOT_TOKEN", "").strip()
     if not token:
@@ -1924,9 +2221,9 @@ def main():
     client.email = os.environ.get("UBI_EMAIL", "").strip()
     client.password = os.environ.get("UBI_PASSWORD", "")
     if bool(client.email) != bool(client.password):
-        print(sp.stamp() + "  Only one of UBI_EMAIL / UBI_PASSWORD is set. Automatic login is off.")
+        print(sp.stamp() + "  Only one of UBI_EMAIL / UBI_PASSWORD is set. Email/password login is off.")
         client.email = client.password = ""
-    # A first remember-me ticket: remember.txt (already read) or the UBI_REMEMBER_TICKET variable.
+    # A first remember-me ticket can come from remember.txt (already read) or this variable.
     client.remember = client.remember or os.environ.get("UBI_REMEMBER_TICKET", "").strip()
     if client.remember:
         print(sp.stamp() + "  A remember-me ticket is available for automatic renewal.")
@@ -1938,11 +2235,11 @@ def main():
         client.ubi = fresh
         print(sp.stamp() + "  Using the ticket from ticket.txt.")
         if client.can_auto_login():
-            print(sp.stamp() + "  Automatic renewal is on: it renews the ticket every 90 minutes "
+            print(sp.stamp() + "  Automatic login is on: it renews the ticket every 90 minutes "
                   "and takes over when it expires.")
     elif client.can_auto_login():
-        print(sp.stamp() + "  No ticket in ticket.txt. Automatic login is on: the bot will log in "
-              "with UBI_EMAIL / UBI_PASSWORD once it is connected to Discord.")
+        print(sp.stamp() + "  No ticket in ticket.txt. Automatic login is on: the bot will get one "
+              "once it is connected to Discord.")
     else:
         client.waiting_for_ticket = True
         client.stopped_reason = "No ticket yet."
@@ -1956,7 +2253,12 @@ def main():
     try:
         client.poll = max(MIN_GAP, int(os.environ.get("POLL_SECONDS", "5")))
     except ValueError:
-        client.poll = 25
+        client.poll = 5
+
+    if limits_enabled():
+        print(sp.stamp() + "  Slot limits are ON (default " + str(default_slots()) + " slots).")
+    else:
+        print(sp.stamp() + "  Slot limits are OFF (no SLOT_ROLE_* settings found).")
 
     try:
         client.run(token)
