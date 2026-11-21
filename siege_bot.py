@@ -43,6 +43,8 @@ Type these in the channel you want to use:
                              later /track commands in the SAME channel add a person to it
     /untrack player       -> stops tracking in THIS channel (the message is deleted when nobody
                              is left in this channel)
+    /untrackall           -> OWNER ONLY: stops tracking EVERYONE in THIS channel and deletes
+                             this channel's status message
     /tracking             -> lists what is tracked in THIS channel, and how many slots are used
     /help                 -> shows the person their slots (from their roles) and the commands
                              they can use. Owner-only commands are only shown to the owner.
@@ -486,22 +488,23 @@ HEAD_H = 60
 ROW_H = 134
 AVATAR_SIZE = 84
 ACT_X = 410
-BG = (12, 18, 18)             # near-black green
-ROW_BG = (22, 33, 32)         # tile colour
-HEAD_COLOUR = (94, 234, 190)  # mint
-WHITE = (240, 249, 246)
-SOFT = (168, 192, 186)
-GREY = (108, 132, 127)
-ACCENT = (45, 212, 160)       # mint accent
-TILE_BG = (30, 52, 49)        # letter tile when there is no profile picture
-STATE_COLOUR = {"match": (255, 84, 140), "queue": (250, 204, 21), "lobby": (52, 211, 153),
-                "unknown": (108, 132, 127), "wait": (108, 132, 127), "locked": (96, 104, 102)}
+BG = (10, 10, 12)             # near-black
+ROW_BG = (26, 18, 21)         # dark tile with a slight red tint
+HEAD_COLOUR = (255, 59, 59)   # red
+WHITE = (250, 244, 244)
+SOFT = (210, 188, 188)
+GREY = (128, 110, 112)
+ACCENT = (230, 40, 50)        # main red
+TILE_BG = (64, 24, 30)        # letter tile when there is no profile picture
+STATE_COLOUR = {"match": (255, 64, 80), "queue": (255, 184, 0), "lobby": (60, 220, 130),
+                "unknown": (128, 110, 112), "wait": (128, 110, 112), "locked": (96, 92, 94)}
 STATE_LABEL = {"match": "in match", "queue": "queuing", "lobby": "in lobby",
                "unknown": "unknown", "wait": "waiting", "locked": "locked"}
 FONT_FILES = {
     False: ("/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
             "/usr/share/fonts/dejavu/DejaVuSans.ttf", "DejaVuSans.ttf", "arial.ttf"),
-    True: ("/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
+    True: ("/usr/share/fonts/truetype/dejavu/DejaVuSansCondensed-Bold.ttf",
+           "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
            "/usr/share/fonts/dejavu/DejaVuSans-Bold.ttf", "DejaVuSans-Bold.ttf", "arialbd.ttf"),
 }
 
@@ -591,7 +594,11 @@ def draw_tile(img, d, x0, y0, row, avatar_cache):
     """One player tile: round picture with a coloured ring, name, state chip, activity line."""
     colour = STATE_COLOUR[row["kind"]]
     locked = row["kind"] == "locked"
-    d.rounded_rectangle([x0, y0, x0 + TILE_W - 1, y0 + TILE_H - 1], radius=20, fill=ROW_BG)
+    d.rounded_rectangle([x0, y0, x0 + TILE_W - 1, y0 + TILE_H - 1], radius=20, fill=ROW_BG,
+                        outline=blend(ACCENT, ROW_BG, 0.40), width=2)
+    # red stripe down the left edge
+    d.rounded_rectangle([x0 + 2, y0 + 20, x0 + 6, y0 + TILE_H - 21], radius=2,
+                        fill=GREY if locked else ACCENT)
 
     av = 60
     ax, ay = x0 + 20, y0 + 18
@@ -620,7 +627,7 @@ def draw_tile(img, d, x0, y0, row, avatar_cache):
         line = row["big"] + ((" \u00B7 " + row["small"]) if row["small"] else "")
         line_colour = SOFT
     d.rounded_rectangle([x0 + 18, y0 + 86, x0 + TILE_W - 18, y0 + 87], radius=1,
-                        fill=blend(colour, ROW_BG, 0.35))
+                        fill=blend(colour, ROW_BG, 0.55))
     d.text((x0 + 20, y0 + 93), line, fill=line_colour,
            font=fit_font(d, line, 16, TILE_W - 40, bold=False))
 
@@ -2014,6 +2021,39 @@ async def untrack(interaction: discord.Interaction, player: str):
                                             ephemeral=True)
 
 
+@client.tree.command(name="untrackall",
+                     description="Owner only: stop tracking everyone in this channel")
+@app_commands.default_permissions(manage_guild=True)
+@app_commands.guild_only()
+async def untrackall(interaction: discord.Interaction):
+    if not client.is_owner(interaction.user.id):
+        await interaction.response.send_message("Only the bot owner can use this.", ephemeral=True)
+        return
+    board = client.boards.get(interaction.channel_id)
+    if board is None or not board.players:
+        await interaction.response.send_message("Nothing is being tracked in this channel.",
+                                                ephemeral=True)
+        return
+    await interaction.response.defer(ephemeral=True)
+    count = len(board.players)
+    del client.boards[board.channel_id]
+    try:
+        channel = client.get_channel(board.channel_id) or await client.fetch_channel(board.channel_id)
+        for mid in board.message_ids:
+            try:
+                await channel.get_partial_message(mid).delete()
+            except discord.HTTPException:
+                pass  # already gone: not a problem
+        for group in client.matches.pop(board.channel_id, []):
+            await client.delete_match(board.channel_id, group)
+    except discord.HTTPException:
+        pass  # channel gone: not a problem
+    client.prune_status()
+    client.save()
+    await interaction.followup.send("Stopped tracking all " + str(count)
+                                    + " player(s) in this channel.", ephemeral=True)
+
+
 @client.tree.command(name="tracking", description="List the players tracked in this channel")
 @app_commands.default_permissions(manage_guild=True)
 @app_commands.guild_only()
@@ -2110,6 +2150,7 @@ async def help_command(interaction: discord.Interaction):
         lines.append("**/setup**: create the 5/10/15/20 Slots roles and link them.")
         lines.append("**/ticket**: paste a fresh Ubisoft ticket.")
         lines.append("**/slotrefresh**: delete and re-post this channel's board.")
+        lines.append("**/untrackall**: stop tracking everyone in this channel.")
         lines.append("**/match** `player`: experimental, attach Ubisoft's raw match-state reply.")
 
     await interaction.response.send_message("\n".join(lines)[:1900], ephemeral=True)
