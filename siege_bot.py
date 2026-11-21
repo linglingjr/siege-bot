@@ -41,6 +41,8 @@ Type these in the channel you want to use:
     /track player [name]  -> player can be a Ubisoft username OR a profile ID.
                              The first /track in a channel posts that channel's status message;
                              later /track commands in the SAME channel add a person to it
+    /trackall players     -> tracks many players at once: put commas between the names, like
+                             Satex.,Beaulo,Skyte-.KingGeorge (same slot limits as /track)
     /untrack player       -> stops tracking in THIS channel (the message is deleted when nobody
                              is left in this channel)
     /untrackall           -> OWNER ONLY: stops tracking EVERYONE in THIS channel and deletes
@@ -1985,6 +1987,176 @@ async def tracked_name_choices(interaction: discord.Interaction, current: str):
     return [app_commands.Choice(name=p["name"][:100], value=pid) for pid, p in matches[:25]]
 
 
+@client.tree.command(name="trackall",
+                     description="Track many players at once (put commas between the names)")
+@app_commands.describe(players="Usernames or profile IDs with commas between, like: Satex.,Beaulo,Skyte-.KingGeorge")
+@app_commands.default_permissions(manage_guild=True)
+@app_commands.guild_only()
+async def trackall(interaction: discord.Interaction, players: str):
+    names = []
+    for part in players.split(","):
+        part = part.strip()
+        if part and part.lower() not in [n.lower() for n in names]:
+            names.append(part)
+    if not names:
+        await interaction.response.send_message(
+            "Type at least one name, with commas between them, like: Satex.,Beaulo,Skyte-.KingGeorge",
+            ephemeral=True)
+        return
+    if len(names) > MAX_PLAYERS:
+        await interaction.response.send_message(
+            "That is too many names at once. The most a channel can hold is "
+            + str(MAX_PLAYERS) + ".", ephemeral=True)
+        return
+    if client.stopped_reason:
+        await interaction.response.send_message(
+            "Tracking is paused: " + client.stopped_reason
+            + " The owner can paste a fresh ticket with /ticket (or into ticket.txt); this will "
+            "start working on its own.", ephemeral=True)
+        return
+    if interaction.channel is None:
+        await interaction.response.send_message("I cannot see this channel.", ephemeral=True)
+        return
+    if client.ubi is None:
+        await interaction.response.send_message("I do not have a working ticket right now.",
+                                                ephemeral=True)
+        return
+
+    await interaction.response.defer(ephemeral=True)
+
+    channel_id = interaction.channel.id
+    user_is_owner = client.is_owner(interaction.user.id)
+
+    # Slot limit, worked out the same way as /track.
+    board = client.boards.get(channel_id)
+    if board is not None:
+        if board.owner_id is None and not user_is_owner:
+            board.owner_id = interaction.user.id     # first person to use /track here owns it
+            client.save()
+        await client.sync_board_limit(board, interaction.user)
+        limit = board.limit
+    elif limits_enabled() and not user_is_owner:
+        limit = limit_from_roles({role.id for role in getattr(interaction.user, "roles", [])})
+    else:
+        limit = None
+
+    working = board
+    if working is None:
+        working = Board(channel_id)
+        working.owner_id = interaction.user.id
+        working.limit = limit
+    if limit is not None and len(working.players) >= limit:
+        await interaction.followup.send(slot_notice(len(working.players), limit), ephemeral=True)
+        return
+
+    added, already, not_found, no_room = [], [], [], []
+    problem = ""
+    for index, text in enumerate(names):
+        if len(working.players) >= MAX_PLAYERS or (limit is not None
+                                                   and len(working.players) >= limit):
+            no_room.append(text)
+            continue
+        pid = None
+        looked_up_name = ""
+        try:
+            pid = str(uuid.UUID(text))
+        except ValueError:
+            pass
+        if pid is None:
+            found = None
+            refused = False
+            busy = False
+            for attempt in range(2):
+                try:
+                    found = await asyncio.to_thread(lookup_name_any_ticket, text, client.ubi)
+                    refused = False
+                    break
+                except sp.AuthError:
+                    refused = True
+                    if attempt == 0 and await client.auto_login():
+                        continue
+                    break
+                except sp.RetryLater:
+                    busy = True
+                    break
+            if refused:
+                problem = ("Ubisoft refused the name lookup (401/403), so I stopped. The ticket "
+                           "may have expired. Not checked: " + ", ".join(names[index:]))
+                break
+            if busy:
+                problem = ("Ubisoft is busy right now, so I stopped. Try again shortly. "
+                           "Not checked: " + ", ".join(names[index:]))
+                break
+            if not found:
+                not_found.append(text)
+                continue
+            pid, looked_up_name = found
+        if pid in working.players:
+            already.append(looked_up_name or text)
+            continue
+        display = looked_up_name[:40]
+        if not display:
+            for other in client.boards.values():
+                if pid in other.players:
+                    display = other.players[pid]["name"]
+                    break
+        if not display and client.ubi:
+            auth, session_id, app_id = client.ubi
+            try:
+                got = await asyncio.to_thread(sp.fetch_profile_name, pid, auth, session_id, app_id)
+                if got:
+                    display = got[:40]
+            except (sp.AuthError, sp.RetryLater):
+                pass
+        display = display or ("Player " + pid[:8])
+        client.ensure_status(pid)
+        working.players[pid] = {"name": display, "notify": set(), "custom": False}
+        added.append(display)
+
+    if added:
+        if board is None:
+            # First players in this channel: post this channel's own status message.
+            try:
+                msg_text, png = await client.message_parts(working, 0)
+                message = await interaction.channel.send(
+                    content=msg_text, view=client.make_view(working, 0),
+                    files=[discord.File(io.BytesIO(png), filename="status.png")] if png else [],
+                    allowed_mentions=discord.AllowedMentions.none())
+            except discord.HTTPException:
+                client.prune_status()
+                await interaction.followup.send(
+                    "I could not post here. Check that the bot has View Channel, Send Messages "
+                    "and Attach Files in this channel.", ephemeral=True)
+                return
+            working.message_ids = [message.id]
+            client.boards[channel_id] = working
+            client.save()
+        else:
+            client.save()
+            await client.render_board(working)
+        client.wake.set()
+
+    lines = []
+    if added:
+        lines.append("Added " + str(len(added)) + ": " + ", ".join(added))
+    if already:
+        lines.append("Already tracked here: " + ", ".join(already))
+    if not_found:
+        lines.append("Could not find: " + ", ".join(not_found)
+                     + " (check the spelling, or use the profile ID)")
+    if no_room:
+        lines.append("No room for: " + ", ".join(no_room))
+        if limit is not None:
+            lines.append(slot_notice(len(working.players), limit))
+        else:
+            lines.append("This channel's board is full (" + str(MAX_PLAYERS) + " players).")
+    if problem:
+        lines.append(problem)
+    if not lines:
+        lines.append("Nothing was added.")
+    await interaction.followup.send("\n".join(lines)[:1900], ephemeral=True)
+
+
 @client.tree.command(name="untrack", description="Stop tracking a player in this channel")
 @app_commands.describe(player="Pick from the list of players tracked in this channel")
 @app_commands.autocomplete(player=tracked_name_choices)
@@ -2135,6 +2307,7 @@ async def help_command(interaction: discord.Interaction):
     lines.append("")
     lines.append("**Commands**")
     lines.append("**/track** `player` `[name]`: start tracking a player (Ubisoft username or profile ID) in this channel.")
+    lines.append("**/trackall** `players`: track many players at once, with commas between the names.")
     lines.append("**/untrack** `player`: stop tracking a player here and free up a slot.")
     lines.append("**/tracking**: list who is tracked in this channel and how many slots are used.")
     lines.append("**/help**: show this message.")
