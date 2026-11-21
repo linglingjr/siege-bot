@@ -404,6 +404,8 @@ def lookup_profile_by_name(name, auth, session_id, app_id):
                          headers=sp.clean(headers), timeout=20)
     except requests.RequestException:
         raise sp.RetryLater()
+    print(sp.stamp() + "  Name lookup answered HTTP " + str(r.status_code)
+          + " (app " + app_id[:8] + ")." + (sp.reply_hint(r) if r.status_code != 200 else ""))
     if r.status_code in (401, 403):
         raise sp.AuthError()
     if r.status_code == 429:
@@ -437,6 +439,29 @@ def lookup_profile_by_name(name, auth, session_id, app_id):
     except ValueError:
         return None
     return pid, str(chosen.get("nameOnPlatform") or name).strip()
+
+
+def lookup_name_any_ticket(name, ubi):
+    """Tries the name lookup with a swapped ticket first, then with the plain ticket."""
+    auth, session_id, app_id = ubi
+    tries = []
+    swapped = exchange_ticket(auth, session_id, MAIN_AUTH_APP_ID)
+    print(sp.stamp() + "  Ticket swap for the name lookup: " + ("worked" if swapped else "failed"))
+    if swapped:
+        tries.append((swapped[0], swapped[1], MAIN_AUTH_APP_ID))
+    tries.append((auth, session_id, app_id))
+    refused = False
+    for a, s, app in tries:
+        try:
+            found = lookup_profile_by_name(name, a, s, app)
+        except sp.AuthError:
+            refused = True
+            continue
+        if found:
+            return found
+    if refused:
+        raise sp.AuthError()
+    return None
 
 
 def classify(status):
@@ -1803,13 +1828,8 @@ async def track(interaction: discord.Interaction, player: str, name: Optional[st
             await interaction.followup.send(
                 "I need a Ubisoft username or a profile ID, and a working ticket.", ephemeral=True)
             return
-        auth, session_id, app_id = client.ubi
-        swapped = await asyncio.to_thread(exchange_ticket, auth, session_id, MAIN_AUTH_APP_ID)
-        if swapped:
-            auth, session_id = swapped
-            app_id = MAIN_AUTH_APP_ID
         try:
-            found = await asyncio.to_thread(lookup_profile_by_name, text, auth, session_id, app_id)
+            found = await asyncio.to_thread(lookup_name_any_ticket, text, client.ubi)
         except sp.AuthError:
             await interaction.followup.send(
                 "Ubisoft refused the name lookup (401/403). The ticket may have expired, or this "
