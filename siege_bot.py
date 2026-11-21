@@ -1661,6 +1661,11 @@ class SiegeBot(discord.Client):
                     await self.resume("New ticket found in ticket.txt. Resuming.")
 
             wait_next = self.poll
+            # Renew the ticket on schedule even when nobody is tracked yet (otherwise an empty
+            # bot never renews, and the ticket in ticket.txt just expires).
+            if (self.can_auto_login() and not self.waiting_for_ticket
+                    and time.time() - max(self.login_ok_at, self.last_login) > RENEW_EVERY):
+                await self.auto_login()
             ids = self.all_pids()      # every active player on every board, each one once
             if not ids or self.ubi is None:
                 continue
@@ -1828,17 +1833,28 @@ async def track(interaction: discord.Interaction, player: str, name: Optional[st
             await interaction.followup.send(
                 "I need a Ubisoft username or a profile ID, and a working ticket.", ephemeral=True)
             return
-        try:
-            found = await asyncio.to_thread(lookup_name_any_ticket, text, client.ubi)
-        except sp.AuthError:
+        found = None
+        refused = False
+        for attempt in range(2):
+            try:
+                found = await asyncio.to_thread(lookup_name_any_ticket, text, client.ubi)
+                refused = False
+                break
+            except sp.AuthError:
+                refused = True
+                # The ticket may simply be expired: renew it once and try again.
+                if attempt == 0 and await client.auto_login():
+                    continue
+                break
+            except sp.RetryLater:
+                await interaction.followup.send("Ubisoft is busy right now. Try again shortly.",
+                                                ephemeral=True)
+                return
+        if refused:
             await interaction.followup.send(
                 "Ubisoft refused the name lookup (401/403). The ticket may have expired, or this "
                 "route may not be allowed with it. You can still use the profile ID instead.",
                 ephemeral=True)
-            return
-        except sp.RetryLater:
-            await interaction.followup.send("Ubisoft is busy right now. Try again shortly.",
-                                            ephemeral=True)
             return
         if not found:
             await interaction.followup.send(
