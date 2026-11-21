@@ -958,11 +958,35 @@ class SiegeBot(discord.Client):
         self.boards[board.channel_id] = board
         return board
 
+    def backup_data_file(self):
+        """Keeps a dated copy of tracked.json each time the bot starts (the last 5 are kept), so
+        a bad save or a wrong DATA_DIR can never wipe the only copy of your tracked players."""
+        try:
+            if not os.path.exists(DATA_FILE) or os.path.getsize(DATA_FILE) < 3:
+                return
+            stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
+            with open(DATA_FILE, "rb") as src, open(DATA_FILE + "." + stamp + ".bak", "wb") as dst:
+                dst.write(src.read())
+            old = sorted(n for n in os.listdir(DATA_DIR)
+                         if n.startswith("tracked.json.") and n.endswith(".bak"))
+            for name in old[:-5]:
+                os.remove(os.path.join(DATA_DIR, name))
+        except OSError:
+            print(sp.stamp() + "  Could not make a backup of tracked.json.")
+
     def load(self):
+        print(sp.stamp() + "  Data folder: " + DATA_DIR + "  (tracked.json "
+              + ("found, " + str(os.path.getsize(DATA_FILE)) + " bytes"
+                 if os.path.exists(DATA_FILE) else "NOT found") + ")")
+        self.backup_data_file()
         try:
             with open(DATA_FILE, "r", encoding="utf-8") as f:
                 data = json.load(f)
-        except (OSError, ValueError):
+        except OSError:
+            return
+        except ValueError:
+            print(sp.stamp() + "  tracked.json exists but could not be read. It was backed up as "
+                  "tracked.json.*.bak and the bot started empty.")
             return
         migrated = False
         if isinstance(data, dict):
