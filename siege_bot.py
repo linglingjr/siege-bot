@@ -48,6 +48,12 @@ Type these in the channel you want to use:
     /untrackall           -> OWNER ONLY: stops tracking EVERYONE in THIS channel and deletes
                              this channel's status message
     /tracking             -> lists what is tracked in THIS channel, and how many slots are used
+    /queue                -> checks everyone tracked in THIS channel. If nobody is queuing or in
+                             the menu it says you are safe to queue. After that the bot pings you
+                             if anyone starts queuing or gets in menu, until you use /queue again
+                             (the watch is kept in memory only, so a restart forgets it)
+    /queueall             -> OWNER ONLY: checks every channel once and lists who is queuing or in
+                             the menu
     /help                 -> shows the person their slots (from their roles) and the commands
                              they can use. Owner-only commands are only shown to the owner.
     /setslotlimit role user [channel] -> OWNER ONLY: sets who a channel belongs to AND gives them
@@ -791,6 +797,7 @@ class SiegeBot(discord.Client):
         self.name_cursor = 0       # which player gets the next name check
         self.last_name_check = 0.0
         self.render_task = None    # background board redraw, so Discord rate limits never stall polling
+        self.queue_watches = {}    # (channel id, user id) -> {"seen": ...} for /queue
         # automatic login (only used when UBI_EMAIL and UBI_PASSWORD are set)
         self.email = ""
         self.password = ""
@@ -1189,6 +1196,56 @@ class SiegeBot(discord.Client):
                                delete_after=NOTIFY_DELETE_AFTER)
         except discord.HTTPException:
             print(sp.stamp() + "  Could not post the ping.")
+
+    # ---------- /queue safety check ----------
+    def queue_snapshot(self, board):
+        """pid -> 'queue' / 'lobby' / 'unknown' for the active players on a board.
+        Players who are in a match are left out (they are not a danger to queue)."""
+        snap = {}
+        for pid in board.active_pids():
+            kind = classify(self.status_for(pid)["status"])
+            if kind in ("queue", "lobby"):
+                snap[pid] = kind
+            elif kind in ("unknown", "wait"):
+                snap[pid] = "unknown"
+        return snap
+
+    def queue_lines(self, board, snap):
+        """Returns (lines about who is queuing / in menu, names that could not be seen)."""
+        queuing = [board.players[p]["name"] for p, k in snap.items() if k == "queue"]
+        menu = [board.players[p]["name"] for p, k in snap.items() if k == "lobby"]
+        unknown = [board.players[p]["name"] for p, k in snap.items() if k == "unknown"]
+        lines = []
+        if queuing:
+            lines.append("\U0001F6A8 **Queuing:** " + ", ".join(queuing))
+        if menu:
+            lines.append("\U0001F6AA **In menu:** " + ", ".join(menu))
+        return lines, unknown
+
+    async def check_queue_watches(self):
+        """Pings people who ran /queue when somebody new starts queuing or gets in menu."""
+        if not self.queue_watches or self.waiting_for_ticket:
+            return
+        for key, watch in list(self.queue_watches.items()):
+            channel_id, user_id = key
+            board = self.boards.get(channel_id)
+            if board is None:
+                self.queue_watches.pop(key, None)
+                continue
+            snap = self.queue_snapshot(board)
+            bad = {p: k for p, k in snap.items() if k in ("queue", "lobby")}
+            fresh = any(watch["seen"].get(p) != k for p, k in bad.items())
+            watch["seen"] = bad
+            if not fresh:
+                continue
+            lines, _ = self.queue_lines(board, snap)
+            text = "<@" + str(user_id) + "> \u26A0\uFE0F **Not safe to queue!**\n" + "\n".join(lines)
+            mentions = discord.AllowedMentions(users=[discord.Object(id=user_id)])
+            try:
+                channel = self.get_channel(channel_id) or await self.fetch_channel(channel_id)
+                await channel.send(text[:1900], allowed_mentions=mentions, delete_after=60)
+            except discord.HTTPException:
+                print(sp.stamp() + "  Could not post the queue warning.")
 
     # ---------- match detection ----------
     def match_info(self, pid, now):
@@ -1807,6 +1864,7 @@ class SiegeBot(discord.Client):
                     entry = board.players.get(pid)
                     if entry and pid not in board.locked_pids():
                         await self.notify_ping(board, entry, kind)
+            await self.check_queue_watches()
 
 
 client = SiegeBot()
@@ -2310,6 +2368,7 @@ async def help_command(interaction: discord.Interaction):
     lines.append("**/trackall** `players`: track many players at once, with commas between the names.")
     lines.append("**/untrack** `player`: stop tracking a player here and free up a slot.")
     lines.append("**/tracking**: list who is tracked in this channel and how many slots are used.")
+    lines.append("**/queue**: check if it is safe to queue; pings you if someone starts queuing or gets in menu.")
     lines.append("**/help**: show this message.")
     lines.append("")
     lines.append("Press a player's \U0001F514 button on the board to get pinged when they get out "
@@ -2324,6 +2383,7 @@ async def help_command(interaction: discord.Interaction):
         lines.append("**/ticket**: paste a fresh Ubisoft ticket.")
         lines.append("**/slotrefresh**: delete and re-post this channel's board.")
         lines.append("**/untrackall**: stop tracking everyone in this channel.")
+        lines.append("**/queueall**: check every channel for queuing or menu players.")
         lines.append("**/match** `player`: experimental, attach Ubisoft's raw match-state reply.")
 
     await interaction.response.send_message("\n".join(lines)[:1900], ephemeral=True)
@@ -2519,6 +2579,62 @@ async def match(interaction: discord.Interaction, player: str):
     await interaction.followup.send(
         "Raw match-state reply attached.",
         file=discord.File(io.BytesIO(data), filename="match_state.json"), ephemeral=True)
+
+
+@client.tree.command(name="queue",
+                     description="Check if it is safe to queue, and get pinged if that changes")
+@app_commands.default_permissions(manage_guild=True)
+@app_commands.guild_only()
+async def queue_command(interaction: discord.Interaction):
+    board = client.boards.get(interaction.channel_id)
+    if board is None or not board.players:
+        await interaction.response.send_message(
+            "Nobody is tracked in this channel. Use /track first.", ephemeral=True)
+        return
+    if client.waiting_for_ticket:
+        await interaction.response.send_message(
+            "Tracking is paused, so I cannot check right now: " + client.stopped_reason,
+            ephemeral=True)
+        return
+    snap = client.queue_snapshot(board)
+    bad = {p: k for p, k in snap.items() if k in ("queue", "lobby")}
+    client.queue_watches[(interaction.channel_id, interaction.user.id)] = {"seen": dict(bad)}
+    lines, unknown = client.queue_lines(board, snap)
+    if bad:
+        text = "\u26A0\uFE0F **Not safe to queue!**\n" + "\n".join(lines)
+    else:
+        text = "\u2705 **You are safe to queue.**"
+    if unknown:
+        text += "\n-# Could not see: " + ", ".join(unknown)
+    text += ("\nI will ping you in this channel if anyone starts queuing or gets in menu. "
+             "Use /queue again to check again.")
+    await interaction.response.send_message(text[:1900], ephemeral=True)
+
+
+@client.tree.command(name="queueall",
+                     description="Owner only: check every channel for queuing or menu players")
+@app_commands.default_permissions(manage_guild=True)
+@app_commands.guild_only()
+async def queueall(interaction: discord.Interaction):
+    if not client.is_owner(interaction.user.id):
+        await interaction.response.send_message("Only the bot owner can use this.", ephemeral=True)
+        return
+    if client.waiting_for_ticket:
+        await interaction.response.send_message(
+            "Tracking is paused, so I cannot check right now: " + client.stopped_reason,
+            ephemeral=True)
+        return
+    lines = []
+    for board in client.boards.values():
+        snap = client.queue_snapshot(board)
+        found, _ = client.queue_lines(board, snap)
+        if found:
+            lines.append("<#" + str(board.channel_id) + ">\n" + "\n".join(found))
+    if lines:
+        text = "\u26A0\uFE0F **Someone is queuing or in menu:**\n\n" + "\n\n".join(lines)
+    else:
+        text = "\u2705 Nobody is queuing or in menu in any channel."
+    await interaction.response.send_message(text[:1900], ephemeral=True)
 
 
 def main():
