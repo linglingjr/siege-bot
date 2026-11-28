@@ -57,6 +57,17 @@ Type these in the channel you want to use:
                              Every channel with players also keeps a green "SAFE to queue" / red
                              "NOT SAFE" message as its LAST message, edited by itself. Anyone who has
                              sat in the menu for AFK_MINUTES (default 10) counts as AFK = safe.
+    /servers              -> OWNER ONLY: lists every server the bot is in, whether it is approved,
+                             and how many players it has tracked
+    /approve server_id [slots] -> OWNER ONLY: approves a server (find its ID with /servers).
+                             "slots" = the most players that WHOLE server may track, added up over
+                             all its channels. Leave it blank for no cap.
+    /unapprove server_id  -> OWNER ONLY: removes a server's approval and the bot leaves it
+    SERVER APPROVAL: a server you own (your Discord ID is ALERT_USER_ID) is always approved, with no
+    cap, and nothing changes there. Any other server must be approved with /approve. Until it is,
+    its commands are blocked and nobody in it is tracked. When someone adds the bot to a NEW server
+    that is not approved, the bot leaves by itself. This only switches on once at least one server
+    is approved, so you can never lock yourself out.
     /help                 -> shows the person their slots (from their roles) and the commands
                              they can use. Owner-only commands are only shown to the owner.
     /setslotlimit role user [channel] -> OWNER ONLY: sets who a channel belongs to AND gives them
@@ -748,6 +759,7 @@ class Board:
         self.safety_message_id = None   # the green / red 'safe to queue' message
         self.safety_sig = None
         self.safety_posted = 0.0
+        self.guild_id = None            # the server this channel is in
 
     def pages(self):
         """The players split into pages of PAGE_SIZE: a list of lists of (profile id, entry)."""
@@ -782,10 +794,43 @@ class NotifyButton(discord.ui.Button):
         await client.toggle_notify(interaction, self.board, self.pid)
 
 
+def Embed_blocked():
+    return discord.Embed(title="\u26AA Server not approved",
+                         description="Ask the bot owner to approve this server.",
+                         colour=0x808080)
+
+
+class SiegeTree(app_commands.CommandTree):
+    """Blocks every command in a server the bot owner has not approved."""
+
+    async def interaction_check(self, interaction):
+        gid = interaction.guild_id
+        if gid is None or client.guild_approved(gid):
+            return True
+        name = interaction.command.name if interaction.command else ""
+        if name in ("servers", "approve", "unapprove") and client.is_owner(interaction.user.id):
+            return True
+        owner = os.environ.get("ALERT_USER_ID", "").strip()
+        text = "This server is not approved to use this bot."
+        if owner.isdigit():
+            text += " Ask <@" + owner + "> to approve it."
+        try:
+            await interaction.response.send_message(
+                text, ephemeral=True, allowed_mentions=discord.AllowedMentions.none())
+        except discord.HTTPException:
+            pass
+        return False
+
+    async def on_error(self, interaction, error):
+        if isinstance(error, app_commands.CheckFailure):
+            return      # already answered in interaction_check
+        await super().on_error(interaction, error)
+
+
 class SiegeBot(discord.Client):
     def __init__(self):
         super().__init__(intents=discord.Intents.default())  # no privileged intents needed
-        self.tree = app_commands.CommandTree(self)
+        self.tree = SiegeTree(self)
         self.boards = {}           # channel id -> Board (one status message per channel)
         self.presence = {}           # profile id -> {status, since, checked}, shared by all boards
         self.legacy = []           # old one-embed-per-player messages, deleted once at start
@@ -806,6 +851,7 @@ class SiegeBot(discord.Client):
         self.last_name_check = 0.0
         self.render_task = None    # background board redraw, so Discord rate limits never stall polling
         self.queue_watches = {}    # (channel id, user id) -> {"seen": ...} for /queue
+        self.server_caps = {}      # approved servers: guild id -> total player cap (None = no cap)
         # automatic login (only used when UBI_EMAIL and UBI_PASSWORD are set)
         self.email = ""
         self.password = ""
@@ -830,9 +876,71 @@ class SiegeBot(discord.Client):
         in a steady order."""
         seen = {}
         for board in self.boards.values():
+            if not self.board_allowed(board):
+                continue        # a server the owner has not approved
             for pid in board.active_pids():
                 seen.setdefault(pid, None)
         return list(seen)
+
+    # ---------- approved servers ----------
+    def home_id(self):
+        """The bot owner's Discord user ID (ALERT_USER_ID), or None."""
+        value = os.environ.get("ALERT_USER_ID", "").strip()
+        return int(value) if value.isdigit() else None
+
+    def guild_ok(self, guild):
+        """Is this server approved? Yes if the bot owner owns it or it was approved with /approve."""
+        home = self.home_id()
+        return guild.id in self.server_caps or (home is not None and guild.owner_id == home)
+
+    def enforcing(self):
+        """Server approval only switches on once at least one server is approved, so the owner
+        can never lock themselves out."""
+        return any(self.guild_ok(g) for g in self.guilds)
+
+    def guild_approved(self, guild_id):
+        if guild_id is None or not self.enforcing():
+            return True
+        if guild_id in self.server_caps:
+            return True
+        guild = self.get_guild(guild_id)
+        return bool(guild and self.guild_ok(guild))
+
+    def board_guild_id(self, board):
+        """The server a board's channel is in (worked out once, then remembered)."""
+        if board.guild_id is None:
+            channel = self.get_channel(board.channel_id)
+            gid = getattr(getattr(channel, "guild", None), "id", None)
+            if gid:
+                board.guild_id = gid
+        return board.guild_id
+
+    def board_allowed(self, board):
+        gid = self.board_guild_id(board)
+        return True if gid is None else self.guild_approved(gid)
+
+    def server_cap(self, guild_id):
+        """The most players a whole server may track, or None for no cap."""
+        return self.server_caps.get(guild_id)
+
+    def guild_player_count(self, guild_id):
+        return sum(len(b.players) for b in self.boards.values()
+                   if self.board_guild_id(b) == guild_id)
+
+    async def leave_guild(self, guild):
+        """Forgets a server's boards and leaves it."""
+        for channel in guild.channels:
+            self.boards.pop(channel.id, None)
+            self.matches.pop(channel.id, None)
+            for key in [k for k in self.queue_watches if k[0] == channel.id]:
+                self.queue_watches.pop(key, None)
+        self.prune_status()
+        self.save()
+        try:
+            await guild.leave()
+            print(sp.stamp() + "  Left a server that is not approved.")
+        except discord.HTTPException:
+            print(sp.stamp() + "  Could not leave a server that is not approved.")
 
     def name_for(self, pid):
         for board in self.boards.values():
@@ -978,6 +1086,11 @@ class SiegeBot(discord.Client):
                 board.safety_message_id = int(ref["safety_message_id"])
         except (ValueError, TypeError, AttributeError):
             board.safety_message_id = None
+        try:
+            if ref.get("guild_id"):
+                board.guild_id = int(ref["guild_id"])
+        except (ValueError, TypeError, AttributeError):
+            board.guild_id = None
         if board.channel_id in self.boards:
             # Two saved boards for one channel (can only happen with old data): keep the first.
             for mid in board.message_ids:
@@ -1032,6 +1145,13 @@ class SiegeBot(discord.Client):
                         SAVED_SLOT_ROLES[int(rid)] = int(slots)
                     except (ValueError, TypeError):
                         pass
+            saved_servers = data.get("servers")
+            if isinstance(saved_servers, dict):
+                for gid, slots in saved_servers.items():
+                    try:
+                        self.server_caps[int(gid)] = int(slots) if slots is not None else None
+                    except (ValueError, TypeError):
+                        pass
             alert = data.get("alert")
             if isinstance(alert, dict):
                 try:
@@ -1066,6 +1186,7 @@ class SiegeBot(discord.Client):
 
     def save(self):
         data = {"alert": self.alert,
+                "servers": {str(g): c for g, c in self.server_caps.items()},
                 "slot_roles": {str(rid): slots for rid, slots in SAVED_SLOT_ROLES.items()},
                 "match_messages": [{"channel_id": cid, "message_id": g["message_id"]}
                                    for cid, groups in self.matches.items() for g in groups
@@ -1073,6 +1194,7 @@ class SiegeBot(discord.Client):
                 "boards": [{"channel_id": b.channel_id, "message_ids": b.message_ids,
                             "owner_id": b.owner_id,
                             "safety_message_id": b.safety_message_id,
+                            "guild_id": self.board_guild_id(b),
                             "players": [{"profile_id": pid, "name": p["name"],
                                          "custom": bool(p.get("custom")),
                                          "notify": sorted(p["notify"])}
@@ -1106,6 +1228,11 @@ class SiegeBot(discord.Client):
                 await self.sync_commands(guild)
             print(sp.stamp() + "  Bot is online. " + str(len(self.boards)) + " board(s), tracking "
                   + str(len(self.all_pids())) + " player(s).")
+            if self.enforcing():
+                for g in self.guilds:
+                    if not self.guild_approved(g.id):
+                        print(sp.stamp() + "  Server NOT approved: " + g.name + " (" + str(g.id)
+                              + "). Its commands are blocked. Use /approve or /unapprove.")
             for ref in self.legacy:
                 try:
                     channel = self.get_channel(ref["channel_id"]) or await self.fetch_channel(ref["channel_id"])
@@ -1123,6 +1250,10 @@ class SiegeBot(discord.Client):
                 await self.resolve_alert()
 
     async def on_guild_join(self, guild):
+        if self.enforcing() and not self.guild_ok(guild):
+            print(sp.stamp() + "  Added to a server that is not approved. Leaving it.")
+            await self.leave_guild(guild)
+            return
         await self.sync_commands(guild)
 
     # ---------- the boards ----------
@@ -1174,6 +1305,10 @@ class SiegeBot(discord.Client):
         if not entry or self.boards.get(board.channel_id) is not board:
             await interaction.response.send_message("That player is not tracked any more.",
                                                     ephemeral=True)
+            return
+        if not self.board_allowed(board):
+            await interaction.response.send_message(
+                "This server is not approved to use this bot.", ephemeral=True)
             return
         if pid in board.locked_pids():
             await interaction.response.send_message(
@@ -1271,6 +1406,7 @@ class SiegeBot(discord.Client):
                     self.queue_watches.pop(key, None)
                     continue
                 boards = [board]
+            boards = [b for b in boards if self.board_allowed(b)]
             bad = {}
             for board in boards:
                 for pid, kind in self.queue_snapshot(board).items():
@@ -1293,6 +1429,9 @@ class SiegeBot(discord.Client):
     # ---------- the safe / not safe embed at the bottom of each channel ----------
     def safety_embed(self, board):
         """Returns (embed, signature). Green = safe, red = not safe, grey = cannot tell."""
+        if not self.board_allowed(board):
+            embed = Embed_blocked()
+            return embed, ("blocked",)
         if self.waiting_for_ticket:
             embed = discord.Embed(title="\u26AA Tracking paused",
                                   description="I cannot tell if it is safe to queue right now.",
@@ -1454,6 +1593,8 @@ class SiegeBot(discord.Client):
                 await self.delete_match(cid, group)
             changed = True
         for board in list(self.boards.values()):
+            if not self.board_allowed(board):
+                continue
             infos = {}
             for pid in board.active_pids():
                 info = self.match_info(pid, now)
@@ -1516,6 +1657,8 @@ class SiegeBot(discord.Client):
         """Brings every message of one board up to date, editing only the ones that changed.
         Posts a new message when there are more pages than messages, deletes spare messages
         when there are fewer, and re-posts a message somebody deleted."""
+        if not self.board_allowed(board):
+            stopped = "This server is not approved for this bot. Ask the bot owner."
         pages = board.pages()
         locked = board.locked_pids()
         cid = board.channel_id
@@ -1986,7 +2129,7 @@ class SiegeBot(discord.Client):
             for pid, kind in pings:
                 for board in list(self.boards.values()):
                     entry = board.players.get(pid)
-                    if entry and pid not in board.locked_pids():
+                    if entry and pid not in board.locked_pids() and self.board_allowed(board):
                         await self.notify_ping(board, entry, kind)
             await self.check_queue_watches()
 
@@ -2040,6 +2183,12 @@ async def track(interaction: discord.Interaction, player: str, name: Optional[st
     used = len(board.players) if board else 0
     if limit is not None and used >= limit:
         await interaction.followup.send(slot_notice(used, limit), ephemeral=True)
+        return
+    cap = client.server_cap(interaction.guild_id)
+    if cap is not None and client.guild_player_count(interaction.guild_id) >= cap:
+        await interaction.followup.send(
+            "This server has used all " + str(cap) + " of its tracking slots (added up over all "
+            "its channels). Ask the bot owner for more.", ephemeral=True)
         return
 
     if pid is None:
@@ -2115,6 +2264,7 @@ async def track(interaction: discord.Interaction, player: str, name: Optional[st
         new_board = Board(channel_id)
         new_board.owner_id = interaction.user.id
         new_board.limit = limit
+        new_board.guild_id = interaction.guild_id
         new_board.players[pid] = entry
         try:
             msg_text, png = await client.message_parts(new_board, 0)
@@ -2227,15 +2377,25 @@ async def trackall(interaction: discord.Interaction, players: str):
         working = Board(channel_id)
         working.owner_id = interaction.user.id
         working.limit = limit
+        working.guild_id = interaction.guild_id
     if limit is not None and len(working.players) >= limit:
         await interaction.followup.send(slot_notice(len(working.players), limit), ephemeral=True)
+        return
+
+    cap = client.server_cap(interaction.guild_id)
+    guild_used = client.guild_player_count(interaction.guild_id) if cap is not None else 0
+    if cap is not None and guild_used >= cap:
+        await interaction.followup.send(
+            "This server has used all " + str(cap) + " of its tracking slots (added up over all "
+            "its channels). Ask the bot owner for more.", ephemeral=True)
         return
 
     added, already, not_found, no_room = [], [], [], []
     problem = ""
     for index, text in enumerate(names):
-        if len(working.players) >= MAX_PLAYERS or (limit is not None
-                                                   and len(working.players) >= limit):
+        if (len(working.players) >= MAX_PLAYERS
+                or (limit is not None and len(working.players) >= limit)
+                or (cap is not None and guild_used + len(added) >= cap)):
             no_room.append(text)
             continue
         pid = None
@@ -2328,6 +2488,8 @@ async def trackall(interaction: discord.Interaction, players: str):
                      + " (check the spelling, or use the profile ID)")
     if no_room:
         lines.append("No room for: " + ", ".join(no_room))
+        if cap is not None and guild_used + len(added) >= cap:
+            lines.append("This server's total cap is " + str(cap) + " players.")
         if limit is not None:
             lines.append(slot_notice(len(working.players), limit))
         else:
@@ -2510,6 +2672,9 @@ async def help_command(interaction: discord.Interaction):
         lines.append("**/slotrefresh**: delete and re-post this channel's board.")
         lines.append("**/untrackall**: stop tracking everyone in this channel.")
         lines.append("**/queueall**: turn queue alerts for every channel on or off.")
+        lines.append("**/servers**: list the servers the bot is in and who is approved.")
+        lines.append("**/approve** `server_id` `[slots]`: approve a server, with an optional total player cap.")
+        lines.append("**/unapprove** `server_id`: remove a server's approval and leave it.")
         lines.append("**/match** `player`: experimental, attach Ubisoft's raw match-state reply.")
 
     await interaction.response.send_message("\n".join(lines)[:1900], ephemeral=True)
@@ -2786,6 +2951,104 @@ async def queueall(interaction: discord.Interaction):
              "channel when anyone, in any channel, starts queuing or gets in menu. Use "
              "/queueall again to turn them off.")
     await interaction.response.send_message(text[:1900], ephemeral=True)
+
+
+@client.tree.command(name="servers", description="Owner only: list the servers the bot is in")
+@app_commands.default_permissions(manage_guild=True)
+@app_commands.guild_only()
+async def servers_command(interaction: discord.Interaction):
+    if not client.is_owner(interaction.user.id):
+        await interaction.response.send_message("Only the bot owner can use this.", ephemeral=True)
+        return
+    home = client.home_id()
+    lines = []
+    for g in client.guilds:
+        used = client.guild_player_count(g.id)
+        if home is not None and g.owner_id == home:
+            status = "your server, no cap"
+        elif g.id in client.server_caps:
+            cap = client.server_caps[g.id]
+            status = "approved, " + (str(cap) + " players max" if cap is not None else "no cap")
+        elif client.enforcing():
+            status = "NOT approved (blocked)"
+        else:
+            status = "not approved (not enforced until you approve a server)"
+        lines.append("**" + g.name[:40] + "** `" + str(g.id) + "`\n" + status + " \u00B7 "
+                     + str(used) + " tracked")
+    text = "\n\n".join(lines) or "The bot is not in any server."
+    await interaction.response.send_message(text[:1900], ephemeral=True)
+
+
+@client.tree.command(name="approve",
+                     description="Owner only: approve a server, with an optional total player cap")
+@app_commands.describe(server_id="The server's ID (see /servers)",
+                       slots="Most players the WHOLE server may track (leave blank for no cap)")
+@app_commands.default_permissions(manage_guild=True)
+@app_commands.guild_only()
+async def approve(interaction: discord.Interaction, server_id: str, slots: Optional[int] = None):
+    if not client.is_owner(interaction.user.id):
+        await interaction.response.send_message("Only the bot owner can use this.", ephemeral=True)
+        return
+    text = server_id.strip()
+    if not text.isdigit():
+        await interaction.response.send_message(
+            "That is not a server ID. Use /servers to see the IDs.", ephemeral=True)
+        return
+    gid = int(text)
+    cap = slots if slots and slots > 0 else None
+    client.server_caps[gid] = cap
+    client.save()
+    guild = client.get_guild(gid)
+    reply = "Approved **" + (guild.name if guild else "that server") + "**. "
+    reply += (("Total cap: **" + str(cap) + " players** across all its channels.") if cap
+              else "No cap.")
+    if guild is None:
+        reply += " I am not in it yet, so it will work as soon as I am invited."
+    await interaction.response.send_message(reply[:1900], ephemeral=True)
+    await client.render_all()      # clears any "not approved" text on its boards
+    client.wake.set()
+
+
+@client.tree.command(name="unapprove",
+                     description="Owner only: remove a server's approval and leave it")
+@app_commands.describe(server_id="The server's ID (see /servers)")
+@app_commands.default_permissions(manage_guild=True)
+@app_commands.guild_only()
+async def unapprove(interaction: discord.Interaction, server_id: str):
+    if not client.is_owner(interaction.user.id):
+        await interaction.response.send_message("Only the bot owner can use this.", ephemeral=True)
+        return
+    text = server_id.strip()
+    if not text.isdigit():
+        await interaction.response.send_message(
+            "That is not a server ID. Use /servers to see the IDs.", ephemeral=True)
+        return
+    gid = int(text)
+    guild = client.get_guild(gid)
+    home = client.home_id()
+    if guild is not None and home is not None and guild.owner_id == home:
+        await interaction.response.send_message(
+            "That server is yours, so it is always approved.", ephemeral=True)
+        return
+    if gid not in client.server_caps:
+        await interaction.response.send_message("That server is not on the approved list.",
+                                                ephemeral=True)
+        return
+    old = client.server_caps.pop(gid)
+    if not client.enforcing():
+        client.server_caps[gid] = old
+        await interaction.response.send_message(
+            "That is your only approved server, so I did not remove it. Approve another server "
+            "first.", ephemeral=True)
+        return
+    client.save()
+    if guild is not None:
+        await interaction.response.send_message("Removed **" + guild.name + "** and left it.",
+                                                ephemeral=True)
+        await client.leave_guild(guild)
+    else:
+        await interaction.response.send_message("Removed it from the approved list.",
+                                                ephemeral=True)
 
 
 def main():
