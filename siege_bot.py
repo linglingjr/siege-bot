@@ -48,12 +48,15 @@ Type these in the channel you want to use:
     /untrackall           -> OWNER ONLY: stops tracking EVERYONE in THIS channel and deletes
                              this channel's status message
     /tracking             -> lists what is tracked in THIS channel, and how many slots are used
-    /queue                -> checks everyone tracked in THIS channel. If nobody is queuing or in
-                             the menu it says you are safe to queue. After that the bot pings you
-                             if anyone starts queuing or gets in menu, until you use /queue again
-                             (the watch is kept in memory only, so a restart forgets it)
-    /queueall             -> OWNER ONLY: checks every channel once and lists who is queuing or in
-                             the menu
+    /queue                -> TOGGLE. Turns queue alerts on for THIS channel: it says if it is safe to
+                             queue now, then pings you if anyone starts queuing or gets in menu.
+                             Run it again to turn the alerts off. (Kept in memory only, so a
+                             restart turns them off.)
+    /queueall             -> OWNER ONLY, TOGGLE. Same, but for EVERY channel at once (the pings
+                             are posted in the channel where you ran it).
+                             Every channel with players also keeps a green "SAFE to queue" / red
+                             "NOT SAFE" message as its LAST message, edited by itself. Anyone who has
+                             sat in the menu for AFK_MINUTES (default 10) counts as AFK = safe.
     /help                 -> shows the person their slots (from their roles) and the commands
                              they can use. Owner-only commands are only shown to the owner.
     /setslotlimit role user [channel] -> OWNER ONLY: sets who a channel belongs to AND gives them
@@ -161,6 +164,8 @@ MAX_LOGIN_FAILURES = 3    # failed logins in a row, then automatic login is swit
 EARLY_REFUSAL = 300       # a ticket from a login that is refused within this many seconds counts as a failed login
 RENEW_EVERY = 5400        # seconds; renew the ticket proactively (every 90 minutes)
 NAME_CHECK_GAP = 30       # seconds between name checks (one player per check, rotating)
+AFK_MINUTES_DEFAULT = 10  # in the menu this long = AFK = counted as safe (AFK_MINUTES setting)
+SAFETY_REPOST_GAP = 15    # seconds; the safe/not safe message moves back to the bottom at most this often
 
 # ---------- slot limits ----------
 LIMIT_CHECK_GAP = 300     # seconds between re-checks of channel owners' roles
@@ -740,6 +745,9 @@ class Board:
         self.render_sigs = {}      # page number -> what that page's message last showed
         self.owner_id = None
         self.limit = None
+        self.safety_message_id = None   # the green / red 'safe to queue' message
+        self.safety_sig = None
+        self.safety_posted = 0.0
 
     def pages(self):
         """The players split into pages of PAGE_SIZE: a list of lists of (profile id, entry)."""
@@ -965,6 +973,11 @@ class SiegeBot(discord.Client):
                 board.owner_id = int(ref["owner_id"])
         except (ValueError, TypeError, AttributeError):
             board.owner_id = None
+        try:
+            if ref.get("safety_message_id"):
+                board.safety_message_id = int(ref["safety_message_id"])
+        except (ValueError, TypeError, AttributeError):
+            board.safety_message_id = None
         if board.channel_id in self.boards:
             # Two saved boards for one channel (can only happen with old data): keep the first.
             for mid in board.message_ids:
@@ -1059,6 +1072,7 @@ class SiegeBot(discord.Client):
                                    if g.get("message_id")],
                 "boards": [{"channel_id": b.channel_id, "message_ids": b.message_ids,
                             "owner_id": b.owner_id,
+                            "safety_message_id": b.safety_message_id,
                             "players": [{"profile_id": pid, "name": p["name"],
                                          "custom": bool(p.get("custom")),
                                          "notify": sorted(p["notify"])}
@@ -1199,53 +1213,161 @@ class SiegeBot(discord.Client):
 
     # ---------- /queue safety check ----------
     def queue_snapshot(self, board):
-        """pid -> 'queue' / 'lobby' / 'unknown' for the active players on a board.
-        Players who are in a match are left out (they are not a danger to queue)."""
+        """pid -> 'queue' / 'lobby' / 'afk' / 'unknown' for the active players on a board.
+        Players in a match are left out. A player who has sat in the menu for AFK_MINUTES or
+        longer counts as AFK (safe), because an AFK player never leaves the menu."""
+        try:
+            afk_after = max(1.0, float(os.environ.get("AFK_MINUTES", str(AFK_MINUTES_DEFAULT)))) * 60
+        except ValueError:
+            afk_after = AFK_MINUTES_DEFAULT * 60
+        now = time.time()
         snap = {}
         for pid in board.active_pids():
-            kind = classify(self.status_for(pid)["status"])
-            if kind in ("queue", "lobby"):
+            st = self.status_for(pid)
+            kind = classify(st["status"])
+            if kind == "lobby" and now - st["since"] >= afk_after:
+                snap[pid] = "afk"
+            elif kind in ("queue", "lobby"):
                 snap[pid] = kind
             elif kind in ("unknown", "wait"):
                 snap[pid] = "unknown"
         return snap
 
     def queue_lines(self, board, snap):
-        """Returns (lines about who is queuing / in menu, names that could not be seen)."""
-        queuing = [board.players[p]["name"] for p, k in snap.items() if k == "queue"]
-        menu = [board.players[p]["name"] for p, k in snap.items() if k == "lobby"]
-        unknown = [board.players[p]["name"] for p, k in snap.items() if k == "unknown"]
+        """Returns (lines about who is queuing / in menu, names that could not be seen, AFK names)."""
+        def names(kind):
+            return [board.players[p]["name"] for p, k in snap.items() if k == kind]
+        queuing, menu = names("queue"), names("lobby")
         lines = []
         if queuing:
             lines.append("\U0001F6A8 **Queuing:** " + ", ".join(queuing))
         if menu:
             lines.append("\U0001F6AA **In menu:** " + ", ".join(menu))
-        return lines, unknown
+        return lines, names("unknown"), names("afk")
+
+    def queue_report(self, boards, with_channels=False):
+        """Lines about everyone queuing or in menu on the given boards (empty = all safe)."""
+        out = []
+        for board in boards:
+            lines, _, _ = self.queue_lines(board, self.queue_snapshot(board))
+            if lines:
+                if with_channels:
+                    out.append("<#" + str(board.channel_id) + ">")
+                out.extend(lines)
+        return out
 
     async def check_queue_watches(self):
-        """Pings people who ran /queue when somebody new starts queuing or gets in menu."""
+        """Pings people who turned on /queue (or /queueall) when somebody new starts queuing
+        or gets in menu."""
         if not self.queue_watches or self.waiting_for_ticket:
             return
         for key, watch in list(self.queue_watches.items()):
-            channel_id, user_id = key
-            board = self.boards.get(channel_id)
-            if board is None:
-                self.queue_watches.pop(key, None)
-                continue
-            snap = self.queue_snapshot(board)
-            bad = {p: k for p, k in snap.items() if k in ("queue", "lobby")}
-            fresh = any(watch["seen"].get(p) != k for p, k in bad.items())
+            scope, user_id = key          # scope 0 = every channel (/queueall)
+            if scope == 0:
+                boards = list(self.boards.values())
+            else:
+                board = self.boards.get(scope)
+                if board is None:
+                    self.queue_watches.pop(key, None)
+                    continue
+                boards = [board]
+            bad = {}
+            for board in boards:
+                for pid, kind in self.queue_snapshot(board).items():
+                    if kind in ("queue", "lobby"):
+                        bad[(board.channel_id, pid)] = kind
+            fresh = any(watch["seen"].get(k) != v for k, v in bad.items())
             watch["seen"] = bad
             if not fresh:
                 continue
-            lines, _ = self.queue_lines(board, snap)
+            lines = self.queue_report(boards, with_channels=(scope == 0))
             text = "<@" + str(user_id) + "> \u26A0\uFE0F **Not safe to queue!**\n" + "\n".join(lines)
             mentions = discord.AllowedMentions(users=[discord.Object(id=user_id)])
             try:
-                channel = self.get_channel(channel_id) or await self.fetch_channel(channel_id)
+                post_id = watch["channel_id"]
+                channel = self.get_channel(post_id) or await self.fetch_channel(post_id)
                 await channel.send(text[:1900], allowed_mentions=mentions, delete_after=60)
             except discord.HTTPException:
                 print(sp.stamp() + "  Could not post the queue warning.")
+
+    # ---------- the safe / not safe embed at the bottom of each channel ----------
+    def safety_embed(self, board):
+        """Returns (embed, signature). Green = safe, red = not safe, grey = cannot tell."""
+        if self.waiting_for_ticket:
+            embed = discord.Embed(title="\u26AA Tracking paused",
+                                  description="I cannot tell if it is safe to queue right now.",
+                                  colour=0x808080)
+            return embed, ("paused",)
+        snap = self.queue_snapshot(board)
+        lines, unknown, afk = self.queue_lines(board, snap)
+        if lines:
+            embed = discord.Embed(title="\U0001F534 NOT SAFE to queue",
+                                  description="\n".join(lines), colour=0xE02B2B)
+        elif snap and all(k == "unknown" for k in snap.values()):
+            embed = discord.Embed(title="\u26AA Checking...",
+                                  description="I cannot see anyone's status yet.",
+                                  colour=0x808080)
+        else:
+            embed = discord.Embed(title="\U0001F7E2 SAFE to queue",
+                                  description="Nobody tracked here is queuing or in menu.",
+                                  colour=0x2ECC71)
+        notes = []
+        if afk:
+            notes.append("AFK (counted as safe): " + ", ".join(afk))
+        if unknown:
+            notes.append("Could not see: " + ", ".join(unknown))
+        notes.append("Use /queue to get pinged if this changes")
+        embed.set_footer(text=" \u00B7 ".join(notes)[:2000])
+        return embed, (embed.title, tuple(lines), tuple(afk), tuple(unknown))
+
+    async def update_safety(self, board, channel):
+        """Keeps ONE safe / not safe embed as the last message of the channel. It is edited when
+        the answer changes, and deleted and posted again when other messages push it up."""
+        if not board.players or not board.active_pids():
+            return
+        embed, sig = self.safety_embed(board)
+        now = time.time()
+        mid = board.safety_message_id
+        last = getattr(channel, "last_message_id", None)
+        pushed_up = bool(mid) and last is not None and int(last) != mid
+        if mid and not (pushed_up and now - board.safety_posted >= SAFETY_REPOST_GAP):
+            if sig == board.safety_sig:
+                return
+            try:
+                await channel.get_partial_message(mid).edit(
+                    embed=embed, allowed_mentions=discord.AllowedMentions.none())
+                board.safety_sig = sig
+                return
+            except discord.NotFound:
+                board.safety_message_id = None
+                mid = None
+            except discord.HTTPException:
+                return
+        if mid:
+            try:
+                await channel.get_partial_message(mid).delete()
+            except discord.HTTPException:
+                pass  # already gone, or no permission: not a problem
+        try:
+            message = await channel.send(embed=embed,
+                                         allowed_mentions=discord.AllowedMentions.none())
+        except discord.HTTPException:
+            print(sp.stamp() + "  Could not post the safe to queue message.")
+            return
+        board.safety_message_id = message.id
+        board.safety_sig = sig
+        board.safety_posted = now
+        self.save()
+
+    async def delete_safety(self, channel, board):
+        """Deletes a board's safe / not safe embed."""
+        mid, board.safety_message_id = board.safety_message_id, None
+        board.safety_sig = None
+        if mid:
+            try:
+                await channel.get_partial_message(mid).delete()
+            except discord.HTTPException:
+                pass  # already gone, or no permission: not a problem
 
     # ---------- match detection ----------
     def match_info(self, pid, now):
@@ -1471,6 +1593,8 @@ class SiegeBot(discord.Client):
                 print(sp.stamp() + "  Could not update a status message (HTTP " + str(e.status) + ").")
                 if not have:
                     break
+
+        await self.update_safety(board, channel)
 
     async def render_all(self, stopped=None, force=False):
         """Refreshes every board (each one only if it changed)."""
@@ -2238,6 +2362,7 @@ async def untrack(interaction: discord.Interaction, player: str):
                     await channel.get_partial_message(mid).delete()
                 except discord.HTTPException:
                     pass  # already gone, or no permission: not a problem
+            await client.delete_safety(channel, board)
         except discord.HTTPException:
             pass  # channel gone: not a problem
         client.prune_status()
@@ -2276,6 +2401,7 @@ async def untrackall(interaction: discord.Interaction):
                 pass  # already gone: not a problem
         for group in client.matches.pop(board.channel_id, []):
             await client.delete_match(board.channel_id, group)
+        await client.delete_safety(channel, board)
     except discord.HTTPException:
         pass  # channel gone: not a problem
     client.prune_status()
@@ -2368,7 +2494,7 @@ async def help_command(interaction: discord.Interaction):
     lines.append("**/trackall** `players`: track many players at once, with commas between the names.")
     lines.append("**/untrack** `player`: stop tracking a player here and free up a slot.")
     lines.append("**/tracking**: list who is tracked in this channel and how many slots are used.")
-    lines.append("**/queue**: check if it is safe to queue; pings you if someone starts queuing or gets in menu.")
+    lines.append("**/queue**: turn queue alerts on or off. Pings you if someone starts queuing or gets in menu.")
     lines.append("**/help**: show this message.")
     lines.append("")
     lines.append("Press a player's \U0001F514 button on the board to get pinged when they get out "
@@ -2383,7 +2509,7 @@ async def help_command(interaction: discord.Interaction):
         lines.append("**/ticket**: paste a fresh Ubisoft ticket.")
         lines.append("**/slotrefresh**: delete and re-post this channel's board.")
         lines.append("**/untrackall**: stop tracking everyone in this channel.")
-        lines.append("**/queueall**: check every channel for queuing or menu players.")
+        lines.append("**/queueall**: turn queue alerts for every channel on or off.")
         lines.append("**/match** `player`: experimental, attach Ubisoft's raw match-state reply.")
 
     await interaction.response.send_message("\n".join(lines)[:1900], ephemeral=True)
@@ -2582,10 +2708,17 @@ async def match(interaction: discord.Interaction, player: str):
 
 
 @client.tree.command(name="queue",
-                     description="Check if it is safe to queue, and get pinged if that changes")
+                     description="Turn queue alerts on or off for this channel (run it again to toggle)")
 @app_commands.default_permissions(manage_guild=True)
 @app_commands.guild_only()
 async def queue_command(interaction: discord.Interaction):
+    key = (interaction.channel_id, interaction.user.id)
+    if key in client.queue_watches:
+        del client.queue_watches[key]
+        await interaction.response.send_message(
+            "\U0001F515 **Queue alerts are OFF.** Use /queue again to turn them back on.",
+            ephemeral=True)
+        return
     board = client.boards.get(interaction.channel_id)
     if board is None or not board.players:
         await interaction.response.send_message(
@@ -2597,43 +2730,61 @@ async def queue_command(interaction: discord.Interaction):
             ephemeral=True)
         return
     snap = client.queue_snapshot(board)
-    bad = {p: k for p, k in snap.items() if k in ("queue", "lobby")}
-    client.queue_watches[(interaction.channel_id, interaction.user.id)] = {"seen": dict(bad)}
-    lines, unknown = client.queue_lines(board, snap)
+    bad = {(board.channel_id, p): k for p, k in snap.items() if k in ("queue", "lobby")}
+    client.queue_watches[key] = {"channel_id": interaction.channel_id, "seen": dict(bad)}
+    lines, unknown, afk = client.queue_lines(board, snap)
     if bad:
         text = "\u26A0\uFE0F **Not safe to queue!**\n" + "\n".join(lines)
     else:
         text = "\u2705 **You are safe to queue.**"
+    if afk:
+        text += "\n-# AFK (counted as safe): " + ", ".join(afk)
     if unknown:
         text += "\n-# Could not see: " + ", ".join(unknown)
-    text += ("\nI will ping you in this channel if anyone starts queuing or gets in menu. "
-             "Use /queue again to check again.")
+    text += ("\n\U0001F514 **Queue alerts are ON.** I will ping you here if anyone starts queuing "
+             "or gets in menu. Use /queue again to turn them off.")
     await interaction.response.send_message(text[:1900], ephemeral=True)
 
 
 @client.tree.command(name="queueall",
-                     description="Owner only: check every channel for queuing or menu players")
+                     description="Owner only: turn queue alerts for EVERY channel on or off (toggle)")
 @app_commands.default_permissions(manage_guild=True)
 @app_commands.guild_only()
 async def queueall(interaction: discord.Interaction):
     if not client.is_owner(interaction.user.id):
         await interaction.response.send_message("Only the bot owner can use this.", ephemeral=True)
         return
+    key = (0, interaction.user.id)
+    if key in client.queue_watches:
+        del client.queue_watches[key]
+        await interaction.response.send_message(
+            "\U0001F515 **Queue alerts for every channel are OFF.** Use /queueall again to turn "
+            "them back on.", ephemeral=True)
+        return
     if client.waiting_for_ticket:
         await interaction.response.send_message(
             "Tracking is paused, so I cannot check right now: " + client.stopped_reason,
             ephemeral=True)
         return
-    lines = []
-    for board in client.boards.values():
-        snap = client.queue_snapshot(board)
-        found, _ = client.queue_lines(board, snap)
-        if found:
-            lines.append("<#" + str(board.channel_id) + ">\n" + "\n".join(found))
+    boards = list(client.boards.values())
+    if not boards:
+        await interaction.response.send_message("Nothing is tracked in any channel yet.",
+                                                ephemeral=True)
+        return
+    bad = {}
+    for board in boards:
+        for pid, kind in client.queue_snapshot(board).items():
+            if kind in ("queue", "lobby"):
+                bad[(board.channel_id, pid)] = kind
+    client.queue_watches[key] = {"channel_id": interaction.channel_id, "seen": dict(bad)}
+    lines = client.queue_report(boards, with_channels=True)
     if lines:
-        text = "\u26A0\uFE0F **Someone is queuing or in menu:**\n\n" + "\n\n".join(lines)
+        text = "\u26A0\uFE0F **Someone is queuing or in menu:**\n" + "\n".join(lines)
     else:
-        text = "\u2705 Nobody is queuing or in menu in any channel."
+        text = "\u2705 **Nobody is queuing or in menu in any channel.**"
+    text += ("\n\U0001F514 **Queue alerts for every channel are ON.** I will ping you in this "
+             "channel when anyone, in any channel, starts queuing or gets in menu. Use "
+             "/queueall again to turn them off.")
     await interaction.response.send_message(text[:1900], ephemeral=True)
 
 
