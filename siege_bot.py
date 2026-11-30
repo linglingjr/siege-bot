@@ -1009,6 +1009,7 @@ class SiegeBot(discord.Client):
         self.server_caps = {}      # approved servers: guild id -> total player cap (None = no cap)
         self.web_owner_token = ""   # secret part of the all-channels web page link
         self.web_runner = None
+        self.render_locks = {}     # channel id -> lock, so one board is never redrawn twice at once
         # automatic login (only used when UBI_EMAIL and UBI_PASSWORD are set)
         self.email = ""
         self.password = ""
@@ -1927,6 +1928,14 @@ class SiegeBot(discord.Client):
         self.save()
 
     async def render_board(self, board, stopped="", force=False):
+        """Redraws one board. Only one redraw per board runs at a time, so two parts of the bot
+        asking at once (startup, colour change, polling) never edit the same message together,
+        which is what triggers Discord's rate limit."""
+        lock = self.render_locks.setdefault(board.channel_id, asyncio.Lock())
+        async with lock:
+            await self._render_board(board, stopped=stopped, force=force)
+
+    async def _render_board(self, board, stopped="", force=False):
         """Brings every message of one board up to date, editing only the ones that changed.
         Posts a new message when there are more pages than messages, deletes spare messages
         when there are fewer, and re-posts a message somebody deleted."""
@@ -1992,7 +2001,7 @@ class SiegeBot(discord.Client):
                         # Somebody deleted a status message: re-post the whole board in order.
                         await self.delete_board_messages(channel, board)
                         print(sp.stamp() + "  A status message was deleted, so the board is re-posted.")
-                        await self.render_board(board, stopped=stopped, force=True)
+                        await self._render_board(board, stopped=stopped, force=True)
                         return
                 else:
                     message = await channel.send(content=text, files=files(), view=view,
