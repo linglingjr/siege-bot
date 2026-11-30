@@ -71,6 +71,11 @@ Type these in the channel you want to use:
                              Every channel with players also keeps a green "SAFE to queue" / red
                              "NOT SAFE" message as its LAST message, edited by itself. Anyone who has
                              sat in the menu for AFK_MINUTES (default 10) counts as AFK = safe.
+    /autorole [role]      -> TOGGLE (needs Manage Roles): type a role name or ID and every NEW member
+                             who joins gets that role automatically. Use the same role again to turn
+                             it off. With no role it lists the autoroles. Needs the Server Members
+                             Intent: turn it on in the Discord developer portal (Bot tab) AND set
+                             MEMBERS_INTENT=on in Railway. The bot's own role must sit above the role.
     /servers              -> OWNER ONLY: lists every server the bot is in, whether it is approved,
                              and how many players it has tracked
     /approve server_id [slots] -> OWNER ONLY: approves a server (find its ID with /servers).
@@ -984,7 +989,12 @@ class SiegeTree(app_commands.CommandTree):
 
 class SiegeBot(discord.Client):
     def __init__(self):
-        super().__init__(intents=discord.Intents.default())  # no privileged intents needed
+        intents = discord.Intents.default()
+        # Seeing new members (for /autorole) needs the "Server Members Intent". It stays off unless
+        # MEMBERS_INTENT=on, so the bot can never fail to start because of it.
+        intents.members = os.environ.get("MEMBERS_INTENT", "").strip().lower() in (
+            "1", "on", "true", "yes")
+        super().__init__(intents=intents)
         self.tree = SiegeTree(self)
         self.boards = {}           # channel id -> Board (one status message per channel)
         self.presence = {}           # profile id -> {status, since, checked}, shared by all boards
@@ -1010,6 +1020,7 @@ class SiegeBot(discord.Client):
         self.web_owner_token = ""   # secret part of the all-channels web page link
         self.web_runner = None
         self.render_locks = {}     # channel id -> lock, so one board is never redrawn twice at once
+        self.autoroles = {}        # guild id -> list of role ids given to new members
         # automatic login (only used when UBI_EMAIL and UBI_PASSWORD are set)
         self.email = ""
         self.password = ""
@@ -1414,6 +1425,13 @@ class SiegeBot(discord.Client):
                         THEME["since"] = float(saved_theme["since"])
                 except (KeyError, ValueError, TypeError):
                     pass
+            saved_autoroles = data.get("autoroles")
+            if isinstance(saved_autoroles, dict):
+                for gid, ids in saved_autoroles.items():
+                    try:
+                        self.autoroles[int(gid)] = [int(i) for i in ids]
+                    except (ValueError, TypeError):
+                        pass
             saved_servers = data.get("servers")
             if isinstance(saved_servers, dict):
                 for gid, slots in saved_servers.items():
@@ -1458,6 +1476,7 @@ class SiegeBot(discord.Client):
                 "servers": {str(g): c for g, c in self.server_caps.items()},
                 "theme": {"accent": list(THEME["accent"]), "since": THEME["since"]},
                 "web_owner_token": self.web_owner_token,
+                "autoroles": {str(g): ids for g, ids in self.autoroles.items() if ids},
                 "slot_roles": {str(rid): slots for rid, slots in SAVED_SLOT_ROLES.items()},
                 "match_messages": [{"channel_id": cid, "message_id": g["message_id"]}
                                    for cid, groups in self.matches.items() for g in groups
@@ -1522,6 +1541,33 @@ class SiegeBot(discord.Client):
             self.wake.set()
             if not self.waiting_for_ticket:
                 await self.resolve_alert()
+
+    async def give_autoroles(self, member):
+        """Gives a member the server's autoroles (skips bots and members who have not passed
+        the server's rules screening yet)."""
+        if member.bot or member.pending:
+            return
+        guild = member.guild
+        if not self.guild_approved(guild.id):
+            return
+        roles = []
+        for rid in self.autoroles.get(guild.id, []):
+            role = guild.get_role(rid)
+            if role is not None and role not in member.roles:
+                roles.append(role)
+        if not roles:
+            return
+        try:
+            await member.add_roles(*roles, reason="Autorole")
+        except discord.HTTPException:
+            print(sp.stamp() + "  Could not give an autorole (check Manage Roles and the role order).")
+
+    async def on_member_join(self, member):
+        await self.give_autoroles(member)
+
+    async def on_member_update(self, before, after):
+        if before.pending and not after.pending:     # they just accepted the server rules
+            await self.give_autoroles(after)
 
     async def on_guild_join(self, guild):
         if self.enforcing() and not self.guild_ok(guild):
@@ -2939,6 +2985,7 @@ async def help_command(interaction: discord.Interaction):
     lines.append("**/untrack** `player`: stop tracking a player here and free up a slot.")
     lines.append("**/tracking**: list who is tracked in this channel and how many slots are used.")
     lines.append("**/queue**: turn queue alerts on or off. Pings you if someone starts queuing or gets in menu.")
+    lines.append("**/autorole** `role`: give new members a role automatically (run again to turn it off). Needs Manage Roles.")
     lines.append("**/web**: get a private web page link with a live safe / not safe status and a bell sound.")
     lines.append("**/help**: show this message.")
     lines.append("")
@@ -3373,6 +3420,101 @@ async def web_command(interaction: discord.Interaction, all_channels: bool = Fal
             "who is tracked, so only share it with people you trust. Use /web with reset:True to "
             "make a new link (the old one stops working).")
     await interaction.response.send_message(text[:1900], ephemeral=True)
+
+
+def find_role(guild, text):
+    """Finds a role by name, ID or <@&id>. Returns (role or None, problem text)."""
+    text = text.strip()
+    match = re.fullmatch(r"<@&(\d+)>", text)
+    if match:
+        text = match.group(1)
+    if text.isdigit():
+        role = guild.get_role(int(text))
+        return (role, "") if role else (None, "I could not find a role with that ID.")
+    low = text.lstrip("@").lower()
+    roles = [r for r in guild.roles if not r.is_default()]
+    exact = [r for r in roles if r.name.lower() == low]
+    if len(exact) == 1:
+        return exact[0], ""
+    if len(exact) > 1:
+        return None, "More than one role has that name. Use the role's ID instead."
+    partial = [r for r in roles if low and low in r.name.lower()]
+    if len(partial) == 1:
+        return partial[0], ""
+    if len(partial) > 1:
+        return None, "That matches more than one role. Type the full name, or use the role's ID."
+    return None, "I could not find a role called \"" + text[:40] + "\"."
+
+
+@client.tree.command(name="autorole",
+                     description="Give new members a role automatically (run again to turn it off)")
+@app_commands.describe(role="The role's name or ID (leave blank to see the current autoroles)")
+@app_commands.default_permissions(manage_roles=True)
+@app_commands.guild_only()
+async def autorole(interaction: discord.Interaction, role: Optional[str] = None):
+    guild = interaction.guild
+    current = client.autoroles.get(guild.id, [])
+    if not role or not role.strip():
+        shown = [("<@&" + str(rid) + ">") for rid in current]
+        text = ("New members automatically get: " + ", ".join(shown)) if shown else \
+               "No autoroles are set. Use /autorole and type a role name or ID."
+        await interaction.response.send_message(text[:1900], ephemeral=True,
+                                                allowed_mentions=discord.AllowedMentions.none())
+        return
+    found, problem = find_role(guild, role)
+    if found is None:
+        # Allow turning off a role that was deleted (typed as its ID).
+        text = role.strip()
+        if text.isdigit() and int(text) in current:
+            current.remove(int(text))
+            client.save()
+            await interaction.response.send_message(
+                "\U0001F6D1 Autorole **OFF** for a role that no longer exists.", ephemeral=True)
+            return
+        await interaction.response.send_message(problem, ephemeral=True)
+        return
+    if found.id in current:
+        current.remove(found.id)
+        client.save()
+        await interaction.response.send_message(
+            "\U0001F6D1 Autorole **OFF**: new members will no longer get " + found.mention
+            + ". Run /autorole again to turn it back on.", ephemeral=True,
+            allowed_mentions=discord.AllowedMentions.none())
+        return
+    # Turning it ON: make sure the bot, and the person asking, are allowed to hand out this role.
+    me = guild.me
+    if found.managed:
+        await interaction.response.send_message(
+            "That role is managed by a bot or integration, so it cannot be given out.",
+            ephemeral=True)
+        return
+    if me is None or not me.guild_permissions.manage_roles:
+        await interaction.response.send_message(
+            "I need the **Manage Roles** permission. Give it to the bot in Server Settings > "
+            "Roles, then try again.", ephemeral=True)
+        return
+    if found >= me.top_role:
+        await interaction.response.send_message(
+            "My own role must be ABOVE " + found.mention + ". Drag the bot's role higher in "
+            "Server Settings > Roles, then try again.", ephemeral=True,
+            allowed_mentions=discord.AllowedMentions.none())
+        return
+    user = interaction.user
+    if guild.owner_id != user.id and found >= user.top_role:
+        await interaction.response.send_message(
+            "You can only set autoroles that are below your own highest role.", ephemeral=True)
+        return
+    current.append(found.id)
+    client.autoroles[guild.id] = current
+    client.save()
+    text = ("\u2705 Autorole **ON**: new members will get " + found.mention
+            + ". Run /autorole with the same role to turn it off.")
+    if not client.intents.members:
+        text += ("\n\u26A0\uFE0F I cannot see new members yet. Turn on **Server Members Intent** "
+                 "(Discord developer portal > your bot > Bot tab), then add the variable "
+                 "MEMBERS_INTENT with the value on in Railway.")
+    await interaction.response.send_message(text[:1900], ephemeral=True,
+                                            allowed_mentions=discord.AllowedMentions.none())
 
 
 def main():
