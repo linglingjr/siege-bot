@@ -33,6 +33,20 @@ rounds within 1 of each other, match starts close together), the bot posts one "
 message in that channel, edits it as players join or leave, and deletes it when the match ends.
 Set MATCH_DETECTION=off to turn it off.
 
+BOARD COLOUR: the accent colour of the status pictures (the tile borders and stripes) changes to a
+new random colour every 24 hours, and the boards redraw by themselves. The colour is saved in
+tracked.json, so a restart does not change it early. The green / red "safe to queue" message and
+the state colours (queuing, in lobby, in match) are NOT affected, because those colours mean
+something.
+
+WEB PAGE (bell sound): the bot also runs a small website. /web gives you a private link for the
+channel you type it in (the owner can use /web all_channels:True for one page covering every
+channel). The page shows a big green SAFE / red NOT SAFE panel and a bell button: turn the bell ON
+and the page rings when someone new starts queuing or gets in menu. Anyone who has the link can see
+who is tracked, so share it carefully; /web reset:True makes a new link and the old one stops
+working. On Railway: Settings > Networking > Generate Domain. Optional settings: WEB_BASE_URL (the
+site address, if /web says it is not set up) and WEB_PORT (only used when Railway gives no PORT).
+
 Boards are independent: every channel has its own list of players, its own message and its own
 buttons. The same player can be tracked in several channels. The bot still sends only ONE Ubisoft
 presence request per round, for every player on every board combined (each player once).
@@ -134,7 +148,9 @@ import hashlib
 import io
 import json
 import os
+import random
 import re
+import secrets
 import sys
 import time
 import uuid
@@ -143,6 +159,7 @@ from typing import Optional
 
 import discord
 import requests
+from aiohttp import web
 from discord import app_commands
 from PIL import Image, ImageDraw, ImageFont
 
@@ -533,6 +550,18 @@ FONT_FILES = {
 }
 
 
+THEME_EVERY = 86400   # seconds: the board colour changes every 24 hours
+THEME_PALETTE = [(230, 40, 50), (255, 122, 24), (255, 64, 160), (155, 89, 255), (64, 140, 255),
+                 (0, 200, 220), (20, 200, 160), (130, 220, 40), (220, 50, 220), (100, 100, 255)]
+THEME = {"accent": ACCENT, "since": 0.0}    # today's board colour and when it was picked
+
+
+def pick_new_accent(current):
+    """A random colour from the palette that is different from the current one."""
+    choices = [c for c in THEME_PALETTE if c != tuple(current)]
+    return random.choice(choices)
+
+
 def get_font(size, bold=False):
     for path in FONT_FILES[bold]:
         try:
@@ -593,7 +622,7 @@ def paste_avatar(img, x, y, size, row, avatar_cache, radius):
         except Exception:
             tile = None
     if tile is None:
-        tile = Image.new("RGB", (size, size), TILE_BG)
+        tile = Image.new("RGB", (size, size), blend(THEME["accent"], BG, 0.25))
         ImageDraw.Draw(tile).text((size // 2, size // 2), row["name"][:1].upper(),
                                   fill=WHITE, font=get_font(int(size * 0.48), True), anchor="mm")
     if row["kind"] == "locked":
@@ -616,13 +645,15 @@ def blend(colour, base, amount):
 
 def draw_tile(img, d, x0, y0, row, avatar_cache):
     """One player tile: round picture with a coloured ring, name, state chip, activity line."""
+    accent = THEME["accent"]
+    row_bg = blend(accent, (12, 12, 14), 0.09)
     colour = STATE_COLOUR[row["kind"]]
     locked = row["kind"] == "locked"
-    d.rounded_rectangle([x0, y0, x0 + TILE_W - 1, y0 + TILE_H - 1], radius=20, fill=ROW_BG,
-                        outline=blend(ACCENT, ROW_BG, 0.40), width=2)
+    d.rounded_rectangle([x0, y0, x0 + TILE_W - 1, y0 + TILE_H - 1], radius=20, fill=row_bg,
+                        outline=blend(accent, row_bg, 0.40), width=2)
     # red stripe down the left edge
     d.rounded_rectangle([x0 + 2, y0 + 20, x0 + 6, y0 + TILE_H - 21], radius=2,
-                        fill=GREY if locked else ACCENT)
+                        fill=GREY if locked else accent)
 
     av = 60
     ax, ay = x0 + 20, y0 + 18
@@ -637,7 +668,7 @@ def draw_tile(img, d, x0, y0, row, avatar_cache):
     chip_font = get_font(13, True)
     chip_w = int(d.textlength(label, font=chip_font)) + 22
     d.rounded_rectangle([tx, y0 + 50, tx + chip_w, y0 + 72], radius=11,
-                        fill=blend(colour, ROW_BG, 0.28))
+                        fill=blend(colour, row_bg, 0.28))
     d.text((tx + chip_w // 2, y0 + 61), label, fill=colour, font=chip_font, anchor="mm")
     if row["time"]:
         d.text((x0 + TILE_W - 16, y0 + 61), row["time"], fill=GREY, font=get_font(13),
@@ -651,7 +682,7 @@ def draw_tile(img, d, x0, y0, row, avatar_cache):
         line = row["big"] + ((" \u00B7 " + row["small"]) if row["small"] else "")
         line_colour = SOFT
     d.rounded_rectangle([x0 + 18, y0 + 86, x0 + TILE_W - 18, y0 + 87], radius=1,
-                        fill=blend(colour, ROW_BG, 0.55))
+                        fill=blend(colour, row_bg, 0.55))
     d.text((x0 + 20, y0 + 93), line, fill=line_colour,
            font=fit_font(d, line, 16, TILE_W - 40, bold=False))
 
@@ -760,6 +791,7 @@ class Board:
         self.safety_sig = None
         self.safety_posted = 0.0
         self.guild_id = None            # the server this channel is in
+        self.web_token = None           # secret part of this channel's web page link
 
     def pages(self):
         """The players split into pages of PAGE_SIZE: a list of lists of (profile id, entry)."""
@@ -792,6 +824,129 @@ class NotifyButton(discord.ui.Button):
 
     async def callback(self, interaction):
         await client.toggle_notify(interaction, self.board, self.pid)
+
+
+WEB_HEADERS = {"Cache-Control": "no-store", "X-Robots-Tag": "noindex",
+               "Referrer-Policy": "no-referrer"}
+
+WEB_PAGE = """<!doctype html>
+<html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="robots" content="noindex">
+<title>Queue watcher</title>
+<style>
+:root{color-scheme:dark}
+body{margin:0;font-family:system-ui,Segoe UI,Arial,sans-serif;background:#0b0b0d;color:#f4eeee;min-height:100vh}
+#top{padding:28px 16px;text-align:center;transition:background .3s}
+#top.safe{background:#14532d}
+#top.unsafe{background:#7f1d1d}
+#top.unknown,#top.paused,#top.empty,#top.blocked{background:#374151}
+#title{font-size:clamp(28px,8vw,56px);font-weight:800;margin:0}
+#sub{margin:8px 0 0;opacity:.9;min-height:1.2em}
+#bell{margin-top:18px;padding:12px 24px;font-size:18px;border-radius:999px;border:2px solid #fff;background:transparent;color:#fff;cursor:pointer}
+#bell.on{background:#fff;color:#111}
+main{max-width:720px;margin:0 auto;padding:16px}
+.card{background:#16161a;border:1px solid #2a2a31;border-radius:14px;padding:14px;margin-bottom:12px}
+.card h3{margin:0 0 8px;font-size:16px;opacity:.8}
+.row{display:flex;justify-content:space-between;gap:12px;padding:8px 0;border-top:1px solid #23232a}
+.row:first-of-type{border-top:0}
+.bad{color:#ff8a8a;font-weight:700}
+small{opacity:.6}
+</style></head><body>
+<div id="top" class="unknown"><p id="title">Loading...</p><p id="sub"></p><button id="bell">🔕 Bell: OFF</button></div>
+<main id="list"></main>
+<main><small>Keep this tab open. Press the bell once to allow sound (browsers need a tap). It rings when someone new starts queuing or gets in menu.</small></main>
+<script>
+var token = location.pathname.split("/").pop();
+var bellOn = false, ctx = null, keep = null, prev = null;
+var LABEL = {queue: "🚨 Queuing", lobby: "🚪 In menu", afk: "😴 AFK (counts as safe)", unknown: "❔ Can't see", match: "🎮 In match"};
+var TITLE = {safe: "🟢 SAFE TO QUEUE", unsafe: "🔴 NOT SAFE", unknown: "⚪ CHECKING...", paused: "⚪ TRACKING PAUSED", empty: "⚪ NOBODY TRACKED", blocked: "⚪ SERVER NOT APPROVED"};
+var topEl = document.getElementById("top"), titleEl = document.getElementById("title");
+var subEl = document.getElementById("sub"), listEl = document.getElementById("list");
+var bellEl = document.getElementById("bell");
+function paintBell(){
+  bellEl.textContent = bellOn ? "🔔 Bell: ON" : "🔕 Bell: OFF";
+  bellEl.className = bellOn ? "on" : "";
+}
+function ring(){
+  if(!ctx){ return; }
+  var t = ctx.currentTime;
+  [0, 0.45, 0.9].forEach(function(d){
+    [880, 1760, 2640].forEach(function(f, i){
+      var o = ctx.createOscillator(), g = ctx.createGain();
+      o.type = "sine"; o.frequency.value = f;
+      g.gain.setValueAtTime(0.0001, t + d);
+      g.gain.exponentialRampToValueAtTime([0.5, 0.2, 0.1][i], t + d + 0.01);
+      g.gain.exponentialRampToValueAtTime(0.0001, t + d + 1.2);
+      o.connect(g); g.connect(ctx.destination);
+      o.start(t + d); o.stop(t + d + 1.3);
+    });
+  });
+}
+function startKeep(){
+  if(!ctx || keep){ return; }
+  keep = ctx.createOscillator();
+  var g = ctx.createGain(); g.gain.value = 0.00001;
+  keep.connect(g); g.connect(ctx.destination); keep.start();
+}
+function stopKeep(){
+  if(keep){ try { keep.stop(); } catch(e) {} keep = null; }
+}
+bellEl.onclick = function(){
+  bellOn = !bellOn;
+  if(bellOn){
+    try {
+      ctx = ctx || new (window.AudioContext || window.webkitAudioContext)();
+      if(ctx.resume){ ctx.resume(); }
+      startKeep(); ring();
+    } catch(e) { bellOn = false; }
+  } else { stopKeep(); }
+  paintBell();
+};
+function show(state, title, sub){
+  topEl.className = state; titleEl.textContent = title; subEl.textContent = sub || ""; document.title = title;
+}
+function render(data){
+  var bad = {}, names = [];
+  data.sections.forEach(function(s){
+    s.players.forEach(function(p){
+      if(p.kind === "queue" || p.kind === "lobby"){
+        bad[s.name + "|" + p.name + "|" + p.kind] = 1;
+        names.push(p.name + (p.kind === "queue" ? " (queuing)" : " (in menu)"));
+      }
+    });
+  });
+  if(prev !== null && bellOn){
+    for(var k in bad){ if(!prev[k]){ ring(); break; } }
+  }
+  prev = bad;
+  show(data.state, TITLE[data.state] || "⚪", data.state === "unsafe" ? names.join(", ") : "");
+  listEl.textContent = "";
+  data.sections.forEach(function(s){
+    var card = document.createElement("div"); card.className = "card";
+    var h = document.createElement("h3"); h.textContent = s.name; card.appendChild(h);
+    s.players.forEach(function(p){
+      var row = document.createElement("div"); row.className = "row";
+      var a = document.createElement("span"); a.textContent = p.name;
+      var b = document.createElement("span"); b.textContent = LABEL[p.kind] || p.kind;
+      if(p.kind === "queue" || p.kind === "lobby"){ b.className = "bad"; }
+      row.appendChild(a); row.appendChild(b); card.appendChild(row);
+    });
+    listEl.appendChild(card);
+  });
+}
+function poll(){
+  fetch("/api/" + token, {cache: "no-store"}).then(function(r){
+    if(r.status === 404){ throw new Error("gone"); }
+    if(!r.ok){ throw new Error("bad"); }
+    return r.json();
+  }).then(render).catch(function(e){
+    if(e.message === "gone"){ show("unknown", "This link is not valid", "Ask for a new link with /web"); }
+    else { show("unknown", "Can't reach the server", "Trying again..."); }
+  });
+}
+paintBell(); poll(); setInterval(poll, 3000);
+</script></body></html>"""
 
 
 def Embed_blocked():
@@ -852,6 +1007,8 @@ class SiegeBot(discord.Client):
         self.render_task = None    # background board redraw, so Discord rate limits never stall polling
         self.queue_watches = {}    # (channel id, user id) -> {"seen": ...} for /queue
         self.server_caps = {}      # approved servers: guild id -> total player cap (None = no cap)
+        self.web_owner_token = ""   # secret part of the all-channels web page link
+        self.web_runner = None
         # automatic login (only used when UBI_EMAIL and UBI_PASSWORD are set)
         self.email = ""
         self.password = ""
@@ -1050,6 +1207,105 @@ class SiegeBot(discord.Client):
             except Exception as e:      # never let this loop die
                 print(sp.stamp() + "  Slot limit check failed (" + type(e).__name__ + ").")
 
+    # ---------- the web page (live safe / not safe + bell) ----------
+    @staticmethod
+    def same_token(a, b):
+        return bool(a) and bool(b) and secrets.compare_digest(str(a).encode("utf-8"),
+                                                               str(b).encode("utf-8"))
+
+    def find_web_board(self, token):
+        for board in self.boards.values():
+            if self.same_token(board.web_token, token):
+                return board
+        return None
+
+    def web_base(self):
+        """The public address of the website, or "" when it is not set up yet."""
+        value = os.environ.get("WEB_BASE_URL", "").strip().rstrip("/")
+        if value:
+            return value if value.startswith("http") else "https://" + value
+        domain = os.environ.get("RAILWAY_PUBLIC_DOMAIN", "").strip()
+        return "https://" + domain if domain else ""
+
+    def web_status(self, boards):
+        """What the web page shows: an overall state plus every player's state per channel."""
+        if self.waiting_for_ticket:
+            return {"state": "paused", "sections": []}
+        sections = []
+        skipped = False
+        for board in boards:
+            if not self.board_allowed(board):
+                skipped = True
+                continue
+            snap = self.queue_snapshot(board)
+            channel = self.get_channel(board.channel_id)
+            name = ("#" + channel.name) if getattr(channel, "name", None) else "channel"
+            players = [{"name": board.players[pid]["name"], "kind": snap.get(pid, "match")}
+                       for pid in board.active_pids()]
+            if players:
+                sections.append({"name": name, "players": players})
+        kinds = [p["kind"] for s in sections for p in s["players"]]
+        if not sections:
+            state = "blocked" if skipped else "empty"
+        elif any(k in ("queue", "lobby") for k in kinds):
+            state = "unsafe"
+        elif all(k == "unknown" for k in kinds):
+            state = "unknown"
+        else:
+            state = "safe"
+        return {"state": state, "sections": sections}
+
+    async def web_home(self, request):
+        return web.Response(text="Siege queue watcher is running.", headers=WEB_HEADERS)
+
+    async def web_page(self, request):
+        return web.Response(text=WEB_PAGE, content_type="text/html", headers=WEB_HEADERS)
+
+    async def web_api(self, request):
+        token = request.match_info.get("token", "")
+        if self.same_token(self.web_owner_token, token):
+            boards = list(self.boards.values())
+        else:
+            board = self.find_web_board(token)
+            if board is None:
+                return web.json_response({"error": "not found"}, status=404, headers=WEB_HEADERS)
+            boards = [board]
+        return web.json_response(self.web_status(boards), headers=WEB_HEADERS)
+
+    async def start_web(self):
+        """Starts the small website. On Railway it listens on the PORT Railway gives it."""
+        try:
+            port = int(os.environ.get("PORT") or os.environ.get("WEB_PORT") or 8080)
+        except ValueError:
+            port = 8080
+        try:
+            app = web.Application()
+            app.add_routes([web.get("/", self.web_home),
+                            web.get("/w/{token}", self.web_page),
+                            web.get("/api/{token}", self.web_api)])
+            runner = web.AppRunner(app)
+            await runner.setup()
+            await web.TCPSite(runner, "0.0.0.0", port).start()
+            self.web_runner = runner
+            print(sp.stamp() + "  Web page is listening on port " + str(port) + ".")
+        except Exception as e:      # the bot keeps working even if the website cannot start
+            print(sp.stamp() + "  Could not start the web page (" + type(e).__name__ + ").")
+
+    async def theme_loop(self):
+        """Picks a new random board colour every 24 hours (and on the very first start)."""
+        await self.wait_until_ready()
+        while True:
+            try:
+                if time.time() - THEME["since"] >= THEME_EVERY:
+                    THEME["accent"] = pick_new_accent(THEME["accent"])
+                    THEME["since"] = time.time()
+                    self.save()
+                    print(sp.stamp() + "  Board colour changed.")
+                    await self.render_all()
+            except Exception as e:      # never let this loop die
+                print(sp.stamp() + "  Board colour change failed (" + type(e).__name__ + ").")
+            await asyncio.sleep(300)
+
     # ---------- saving ----------
     def read_players(self, items, board):
         for item in items if isinstance(items, list) else []:
@@ -1091,6 +1347,7 @@ class SiegeBot(discord.Client):
                 board.guild_id = int(ref["guild_id"])
         except (ValueError, TypeError, AttributeError):
             board.guild_id = None
+        board.web_token = str(ref.get("web_token") or "") or None
         if board.channel_id in self.boards:
             # Two saved boards for one channel (can only happen with old data): keep the first.
             for mid in board.message_ids:
@@ -1145,6 +1402,17 @@ class SiegeBot(discord.Client):
                         SAVED_SLOT_ROLES[int(rid)] = int(slots)
                     except (ValueError, TypeError):
                         pass
+            if isinstance(data.get("web_owner_token"), str):
+                self.web_owner_token = data["web_owner_token"]
+            saved_theme = data.get("theme")
+            if isinstance(saved_theme, dict):
+                try:
+                    colour = tuple(int(v) for v in saved_theme["accent"])
+                    if len(colour) == 3 and all(0 <= v <= 255 for v in colour):
+                        THEME["accent"] = colour
+                        THEME["since"] = float(saved_theme["since"])
+                except (KeyError, ValueError, TypeError):
+                    pass
             saved_servers = data.get("servers")
             if isinstance(saved_servers, dict):
                 for gid, slots in saved_servers.items():
@@ -1187,6 +1455,8 @@ class SiegeBot(discord.Client):
     def save(self):
         data = {"alert": self.alert,
                 "servers": {str(g): c for g, c in self.server_caps.items()},
+                "theme": {"accent": list(THEME["accent"]), "since": THEME["since"]},
+                "web_owner_token": self.web_owner_token,
                 "slot_roles": {str(rid): slots for rid, slots in SAVED_SLOT_ROLES.items()},
                 "match_messages": [{"channel_id": cid, "message_id": g["message_id"]}
                                    for cid, groups in self.matches.items() for g in groups
@@ -1195,6 +1465,7 @@ class SiegeBot(discord.Client):
                             "owner_id": b.owner_id,
                             "safety_message_id": b.safety_message_id,
                             "guild_id": self.board_guild_id(b),
+                            "web_token": b.web_token,
                             "players": [{"profile_id": pid, "name": p["name"],
                                          "custom": bool(p.get("custom")),
                                          "notify": sorted(p["notify"])}
@@ -1212,6 +1483,8 @@ class SiegeBot(discord.Client):
         self.load()
         asyncio.create_task(self.poll_loop())
         asyncio.create_task(self.limit_loop())
+        asyncio.create_task(self.theme_loop())
+        asyncio.create_task(self.start_web())
 
     async def sync_commands(self, guild):
         self.tree.copy_global_to(guild=guild)
@@ -1696,7 +1969,7 @@ class SiegeBot(discord.Client):
             self.save()
 
         for index, page in enumerate(pages):
-            sig = (stopped, len(pages), board.limit if locked else None,
+            sig = (stopped, len(pages), board.limit if locked else None, tuple(THEME["accent"]),
                    tuple((pid, p["name"], self.status_for(pid)["status"],
                           int(self.status_for(pid)["since"]), len(p["notify"]), pid in locked)
                          for pid, p in page))
@@ -2657,6 +2930,7 @@ async def help_command(interaction: discord.Interaction):
     lines.append("**/untrack** `player`: stop tracking a player here and free up a slot.")
     lines.append("**/tracking**: list who is tracked in this channel and how many slots are used.")
     lines.append("**/queue**: turn queue alerts on or off. Pings you if someone starts queuing or gets in menu.")
+    lines.append("**/web**: get a private web page link with a live safe / not safe status and a bell sound.")
     lines.append("**/help**: show this message.")
     lines.append("")
     lines.append("Press a player's \U0001F514 button on the board to get pinged when they get out "
@@ -3049,6 +3323,47 @@ async def unapprove(interaction: discord.Interaction, server_id: str):
     else:
         await interaction.response.send_message("Removed it from the approved list.",
                                                 ephemeral=True)
+
+
+@client.tree.command(name="web",
+                     description="Get your private web page link (live safe / not safe + bell sound)")
+@app_commands.describe(all_channels="Owner only: one page covering EVERY channel",
+                       reset="Make a new link (the old link stops working)")
+@app_commands.default_permissions(manage_guild=True)
+@app_commands.guild_only()
+async def web_command(interaction: discord.Interaction, all_channels: bool = False,
+                      reset: bool = False):
+    base = client.web_base()
+    if not base:
+        await interaction.response.send_message(
+            "The web page is not set up yet. In Railway: open the bot service, then Settings > "
+            "Networking > Generate Domain. If this message stays, add a variable called "
+            "WEB_BASE_URL with your domain (starting with https://).", ephemeral=True)
+        return
+    if all_channels:
+        if not client.is_owner(interaction.user.id):
+            await interaction.response.send_message("Only the bot owner can use this.",
+                                                    ephemeral=True)
+            return
+        if reset or not client.web_owner_token:
+            client.web_owner_token = secrets.token_urlsafe(16)
+            client.save()
+        token, label = client.web_owner_token, "every channel"
+    else:
+        board = client.boards.get(interaction.channel_id)
+        if board is None or not board.players:
+            await interaction.response.send_message(
+                "Nobody is tracked in this channel. Use /track first.", ephemeral=True)
+            return
+        if reset or not board.web_token:
+            board.web_token = secrets.token_urlsafe(16)
+            client.save()
+        token, label = board.web_token, "this channel"
+    text = ("**Web page for " + label + ":**\n<" + base + "/w/" + token + ">\n"
+            "Open it and press the bell once to turn the sound on. Anyone with this link can see "
+            "who is tracked, so only share it with people you trust. Use /web with reset:True to "
+            "make a new link (the old one stops working).")
+    await interaction.response.send_message(text[:1900], ephemeral=True)
 
 
 def main():
