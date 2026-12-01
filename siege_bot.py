@@ -4,8 +4,8 @@ Each channel that you /track someone in gets its own status message: a dark pict
 player's profile picture, name, state and activity. A message holds up to 5 players; when you
 /track a 6th person, the bot posts a SECOND message (with its own picture) under the first, and
 so on (up to 25 players per channel). Under each picture there is one button per player on it
-("\U0001F514 Name"). Anyone can press it to be pinged when that player gets out of a game
-(or starts queuing) (press again to turn it off). The ping is posted in that board's channel and deletes
+("\U0001F514 Name"). Anyone can press it to be pinged when that player starts queuing
+(press again to turn it off). The ping is posted in that board's channel and deletes
 itself after 30 seconds.
 
 SLOT LIMITS (optional): each channel belongs to the person who first used /track in it (the
@@ -37,7 +37,7 @@ something.
 WEB PAGE (bell sound): the bot also runs a small website. /web gives you a private link for the
 channel you type it in (the owner can use /web all_channels:True for one page covering every
 channel). The page shows a big green SAFE / red NOT SAFE panel and a bell button: turn the bell ON
-and the page rings when someone new starts queuing or gets in menu. Anyone who has the link can see
+and the page rings when someone new starts queuing. Anyone who has the link can see
 who is tracked, so share it carefully; /web reset:True makes a new link and the old one stops
 working. On Railway: Settings > Networking > Generate Domain. Optional settings: WEB_BASE_URL (the
 site address, if /web says it is not set up) and WEB_PORT (only used when Railway gives no PORT).
@@ -58,14 +58,15 @@ Type these in the channel you want to use:
                              this channel's status message
     /tracking             -> lists what is tracked in THIS channel, and how many slots are used
     /queue                -> TOGGLE. Turns queue alerts on for THIS channel: it says if it is safe to
-                             queue now, then pings you if anyone starts queuing or gets in menu.
+                             queue now, then pings you if anyone starts queuing.
                              Run it again to turn the alerts off. (Kept in memory only, so a
                              restart turns them off.)
     /queueall             -> OWNER ONLY, TOGGLE. Same, but for EVERY channel at once (the pings
                              are posted in the channel where you ran it).
-                             Every channel with players also keeps a green "SAFE to queue" / red
-                             "NOT SAFE" message as its LAST message, edited by itself. Anyone who has
-                             sat in the menu for AFK_MINUTES (default 10) counts as AFK = safe.
+                             Only someone who is QUEUING makes it unsafe; being in the menu or in
+                             a match is safe. Every channel with players also keeps a green "SAFE TO
+                             QUEUE" / red "NOT SAFE TO QUEUE" message as its LAST message, edited by
+                             itself.
     /autorole [role]      -> TOGGLE (needs Manage Roles): type a role name or ID and every NEW member
                              who joins gets that role automatically. Use the same role again to turn
                              it off. With no role it lists the autoroles. Needs the Server Members
@@ -192,7 +193,6 @@ MAX_LOGIN_FAILURES = 3    # failed logins in a row, then automatic login is swit
 EARLY_REFUSAL = 300       # a ticket from a login that is refused within this many seconds counts as a failed login
 RENEW_EVERY = 5400        # seconds; renew the ticket proactively (every 90 minutes)
 NAME_CHECK_GAP = 30       # seconds between name checks (one player per check, rotating)
-AFK_MINUTES_DEFAULT = 10  # in the menu this long = AFK = counted as safe (AFK_MINUTES setting)
 SAFETY_REPOST_GAP = 15    # seconds; the safe/not safe message moves back to the bottom at most this often
 
 # ---------- slot limits ----------
@@ -825,12 +825,12 @@ small{opacity:.6}
 </style></head><body>
 <div id="top" class="unknown"><p id="title">Loading...</p><p id="sub"></p><button id="bell">🔕 Bell: OFF</button></div>
 <main id="list"></main>
-<main><small>Keep this tab open. Press the bell once to allow sound (browsers need a tap). It rings when someone new starts queuing or gets in menu.</small></main>
+<main><small>Keep this tab open. Press the bell once to allow sound (browsers need a tap). It rings when someone new starts queuing.</small></main>
 <script>
 var token = location.pathname.split("/").pop();
 var bellOn = false, ctx = null, keep = null, prev = null;
-var LABEL = {queue: "🚨 Queuing", lobby: "🚪 In menu", afk: "😴 AFK (counts as safe)", unknown: "❔ Can't see", match: "🎮 In match"};
-var TITLE = {safe: "🟢 SAFE TO QUEUE", unsafe: "🔴 NOT SAFE", unknown: "⚪ CHECKING...", paused: "⚪ TRACKING PAUSED", empty: "⚪ NOBODY TRACKED", blocked: "⚪ SERVER NOT APPROVED"};
+var LABEL = {queue: "🚨 Queuing", lobby: "🚪 In menu", unknown: "❔ Can't see", match: "🎮 In match"};
+var TITLE = {safe: "🟢 SAFE TO QUEUE", unsafe: "🔴 NOT SAFE TO QUEUE", unknown: "⚪ CHECKING...", paused: "⚪ TRACKING PAUSED", empty: "⚪ NOBODY TRACKED", blocked: "⚪ SERVER NOT APPROVED"};
 var topEl = document.getElementById("top"), titleEl = document.getElementById("title");
 var subEl = document.getElementById("sub"), listEl = document.getElementById("list");
 var bellEl = document.getElementById("bell");
@@ -880,9 +880,9 @@ function render(data){
   var bad = {}, names = [];
   data.sections.forEach(function(s){
     s.players.forEach(function(p){
-      if(p.kind === "queue" || p.kind === "lobby"){
+      if(p.kind === "queue"){
         bad[s.name + "|" + p.name + "|" + p.kind] = 1;
-        names.push(p.name + (p.kind === "queue" ? " (queuing)" : " (in menu)"));
+        names.push(p.name + " (queuing)");
       }
     });
   });
@@ -899,7 +899,7 @@ function render(data){
       var row = document.createElement("div"); row.className = "row";
       var a = document.createElement("span"); a.textContent = p.name;
       var b = document.createElement("span"); b.textContent = LABEL[p.kind] || p.kind;
-      if(p.kind === "queue" || p.kind === "lobby"){ b.className = "bad"; }
+      if(p.kind === "queue"){ b.className = "bad"; }
       row.appendChild(a); row.appendChild(b); card.appendChild(row);
     });
     listEl.appendChild(card);
@@ -1221,14 +1221,18 @@ class SiegeBot(discord.Client):
             snap = self.queue_snapshot(board)
             channel = self.get_channel(board.channel_id)
             name = ("#" + channel.name) if getattr(channel, "name", None) else "channel"
-            players = [{"name": board.players[pid]["name"], "kind": snap.get(pid, "match")}
-                       for pid in board.active_pids()]
+            players = []
+            for pid in board.active_pids():
+                kind = snap.get(pid)
+                if kind is None:
+                    kind = "lobby" if classify(self.status_for(pid)["status"]) == "lobby" else "match"
+                players.append({"name": board.players[pid]["name"], "kind": kind})
             if players:
                 sections.append({"name": name, "players": players})
         kinds = [p["kind"] for s in sections for p in s["players"]]
         if not sections:
             state = "blocked" if skipped else "empty"
-        elif any(k in ("queue", "lobby") for k in kinds):
+        elif any(k == "queue" for k in kinds):
             state = "unsafe"
         else:
             state = "safe"
@@ -1604,8 +1608,8 @@ class SiegeBot(discord.Client):
             return
         else:
             entry["notify"].add(user_id)
-            reply = ("Okay, I'll ping you when " + entry["name"] + " gets out of a game "
-                     "(or starts queuing). Press the button again to turn it off.")
+            reply = ("Okay, I'll ping you when " + entry["name"] + " starts queuing. "
+                     "Press the button again to turn it off.")
         self.save()
         await interaction.response.send_message(reply, ephemeral=True)
         await self.render_board(board, stopped=self.stopped_text())
@@ -1615,7 +1619,7 @@ class SiegeBot(discord.Client):
         if not entry["notify"]:
             return
         users = sorted(entry["notify"])
-        what = "is queuing!" if kind == "queue" else "just got out of a game!"
+        what = "is queuing!"
         text = ("\U0001F514 " + " ".join("<@" + str(u) + ">" for u in users)
                 + " **" + entry["name"] + "** " + what)
         mentions = discord.AllowedMentions(users=[discord.Object(id=u) for u in users])
@@ -1628,43 +1632,32 @@ class SiegeBot(discord.Client):
 
     # ---------- /queue safety check ----------
     def queue_snapshot(self, board):
-        """pid -> 'queue' / 'lobby' / 'afk' / 'unknown' for the active players on a board.
-        Players in a match are left out. A player who has sat in the menu for AFK_MINUTES or
-        longer counts as AFK (safe), because an AFK player never leaves the menu."""
-        try:
-            afk_after = max(1.0, float(os.environ.get("AFK_MINUTES", str(AFK_MINUTES_DEFAULT)))) * 60
-        except ValueError:
-            afk_after = AFK_MINUTES_DEFAULT * 60
-        now = time.time()
+        """pid -> 'queue' or 'unknown' for the active players on a board. Only somebody who is
+        QUEUING makes it unsafe; being in the menu or in a match is safe."""
         snap = {}
         for pid in board.active_pids():
-            st = self.status_for(pid)
-            kind = classify(st["status"])
-            if kind == "lobby" and now - st["since"] >= afk_after:
-                snap[pid] = "afk"
-            elif kind in ("queue", "lobby"):
-                snap[pid] = kind
+            kind = classify(self.status_for(pid)["status"])
+            if kind == "queue":
+                snap[pid] = "queue"
             elif kind in ("unknown", "wait"):
                 snap[pid] = "unknown"
         return snap
 
     def queue_lines(self, board, snap):
-        """Returns (lines about who is queuing / in menu, names that could not be seen, AFK names)."""
+        """Returns (lines about who is queuing, names that could not be seen)."""
         def names(kind):
             return [board.players[p]["name"] for p, k in snap.items() if k == kind]
-        queuing, menu = names("queue"), names("lobby")
+        queuing = names("queue")
         lines = []
         if queuing:
             lines.append("\U0001F6A8 **Queuing:** " + ", ".join(queuing))
-        if menu:
-            lines.append("\U0001F6AA **In menu:** " + ", ".join(menu))
-        return lines, names("unknown"), names("afk")
+        return lines, names("unknown")
 
     def queue_report(self, boards, with_channels=False):
-        """Lines about everyone queuing or in menu on the given boards (empty = all safe)."""
+        """Lines about everyone queuing on the given boards (empty = all safe)."""
         out = []
         for board in boards:
-            lines, _, _ = self.queue_lines(board, self.queue_snapshot(board))
+            lines, _ = self.queue_lines(board, self.queue_snapshot(board))
             if lines:
                 if with_channels:
                     out.append("<#" + str(board.channel_id) + ">")
@@ -1672,8 +1665,7 @@ class SiegeBot(discord.Client):
         return out
 
     async def check_queue_watches(self):
-        """Pings people who turned on /queue (or /queueall) when somebody new starts queuing
-        or gets in menu."""
+        """Pings people who turned on /queue (or /queueall) when somebody new starts queuing."""
         if not self.queue_watches or self.waiting_for_ticket:
             return
         for key, watch in list(self.queue_watches.items()):
@@ -1690,14 +1682,14 @@ class SiegeBot(discord.Client):
             bad = {}
             for board in boards:
                 for pid, kind in self.queue_snapshot(board).items():
-                    if kind in ("queue", "lobby"):
+                    if kind == "queue":
                         bad[(board.channel_id, pid)] = kind
-            fresh = any(watch["seen"].get(k) != v for k, v in bad.items())
+            fresh = any(k not in watch["seen"] for k in bad)
             watch["seen"] = bad
             if not fresh:
                 continue
             lines = self.queue_report(boards, with_channels=(scope == 0))
-            text = "<@" + str(user_id) + "> \u26A0\uFE0F **Not safe to queue!**\n" + "\n".join(lines)
+            text = "<@" + str(user_id) + "> \U0001F534 **NOT SAFE TO QUEUE!**\n" + "\n".join(lines)
             mentions = discord.AllowedMentions(users=[discord.Object(id=user_id)])
             try:
                 post_id = watch["channel_id"]
@@ -1708,7 +1700,8 @@ class SiegeBot(discord.Client):
 
     # ---------- the safe / not safe embed at the bottom of each channel ----------
     def safety_embed(self, board):
-        """Returns (embed, signature). Green = safe, red = not safe, grey = cannot tell."""
+        """Returns (embed, signature). Green = safe to queue, red = not safe (someone is
+        queuing), grey = tracking is paused or the server is not approved."""
         if not self.board_allowed(board):
             embed = Embed_blocked()
             return embed, ("blocked",)
@@ -1717,23 +1710,16 @@ class SiegeBot(discord.Client):
                                   description="I cannot tell if it is safe to queue right now.",
                                   colour=0x808080)
             return embed, ("paused",)
-        snap = self.queue_snapshot(board)
-        lines, unknown, afk = self.queue_lines(board, snap)
+        lines, unknown = self.queue_lines(board, self.queue_snapshot(board))
         if lines:
-            embed = discord.Embed(title="\U0001F534 NOT SAFE to queue",
+            embed = discord.Embed(title="\U0001F534 NOT SAFE TO QUEUE",
                                   description="\n".join(lines), colour=0xE02B2B)
         else:
-            embed = discord.Embed(title="\U0001F7E2 SAFE to queue",
-                                  description="Nobody tracked here is queuing or in menu.",
-                                  colour=0x2ECC71)
-        notes = []
-        if afk:
-            notes.append("AFK (counted as safe): " + ", ".join(afk))
+            embed = discord.Embed(title="\U0001F7E2 SAFE TO QUEUE",
+                                  description="Nobody is queuing.", colour=0x2ECC71)
         if unknown:
-            notes.append("Could not see: " + ", ".join(unknown))
-        notes.append("Use /queue to get pinged if this changes")
-        embed.set_footer(text=" \u00B7 ".join(notes)[:2000])
-        return embed, (embed.title, tuple(lines), tuple(afk), tuple(unknown))
+            embed.set_footer(text="Could not see " + str(len(unknown)) + " player(s)")
+        return embed, (embed.title, tuple(lines), len(unknown))
 
     async def update_safety(self, board, channel):
         """Keeps ONE safe / not safe embed as the last message of the channel. It is edited when
@@ -2251,7 +2237,7 @@ class SiegeBot(discord.Client):
                         print(sp.stamp() + "  RAW " + pname + ": " + raw[:2000])
 
             now = time.time()
-            pings = []   # (profile id, "queue" or "left")
+            pings = []   # (profile id, "queue")
             for pid in ids:
                 st = self.presence.get(pid)
                 if st is None:
@@ -2266,8 +2252,6 @@ class SiegeBot(discord.Client):
                         if prev_kind is not None:
                             if new_kind == "queue" and prev_kind != "queue":
                                 pings.append((pid, "queue"))
-                            elif prev_kind == "match" and new_kind == "lobby":
-                                pings.append((pid, "left"))
                         st["last_kind"] = new_kind
                     st["status"] = status
                     st["since"] = now
@@ -2812,13 +2796,13 @@ async def help_command(interaction: discord.Interaction):
     lines.append("**/trackall** `players`: track many players at once, with commas between the names.")
     lines.append("**/untrack** `player`: stop tracking a player here and free up a slot.")
     lines.append("**/tracking**: list who is tracked in this channel and how many slots are used.")
-    lines.append("**/queue**: turn queue alerts on or off. Pings you if someone starts queuing or gets in menu.")
+    lines.append("**/queue**: turn queue alerts on or off. Pings you if someone starts queuing.")
     lines.append("**/autorole** `role`: give new members a role automatically (run again to turn it off). Needs Manage Roles.")
     lines.append("**/web**: get a private web page link with a live safe / not safe status and a bell sound.")
     lines.append("**/help**: show this message.")
     lines.append("")
-    lines.append("Press a player's \U0001F514 button on the board to get pinged when they get out "
-                 "of a game or start queuing. Press it again to turn it off.")
+    lines.append("Press a player's \U0001F514 button on the board to get pinged when they start "
+                 "queuing. Press it again to turn it off.")
 
     # ---- owner-only commands, only shown to the owner ----
     if is_owner:
@@ -3053,19 +3037,17 @@ async def queue_command(interaction: discord.Interaction):
             ephemeral=True)
         return
     snap = client.queue_snapshot(board)
-    bad = {(board.channel_id, p): k for p, k in snap.items() if k in ("queue", "lobby")}
+    bad = {(board.channel_id, p): k for p, k in snap.items() if k == "queue"}
     client.queue_watches[key] = {"channel_id": interaction.channel_id, "seen": dict(bad)}
-    lines, unknown, afk = client.queue_lines(board, snap)
+    lines, unknown = client.queue_lines(board, snap)
     if bad:
-        text = "\u26A0\uFE0F **Not safe to queue!**\n" + "\n".join(lines)
+        text = "\U0001F534 **NOT SAFE TO QUEUE!**\n" + "\n".join(lines)
     else:
-        text = "\u2705 **You are safe to queue.**"
-    if afk:
-        text += "\n-# AFK (counted as safe): " + ", ".join(afk)
+        text = "\U0001F7E2 **SAFE TO QUEUE.** Nobody is queuing."
     if unknown:
         text += "\n-# Could not see: " + ", ".join(unknown)
-    text += ("\n\U0001F514 **Queue alerts are ON.** I will ping you here if anyone starts queuing "
-             "or gets in menu. Use /queue again to turn them off.")
+    text += ("\n\U0001F514 **Queue alerts are ON.** I will ping you here if anyone starts queuing. "
+             "Use /queue again to turn them off.")
     await interaction.response.send_message(text[:1900], ephemeral=True)
 
 
@@ -3097,16 +3079,16 @@ async def queueall(interaction: discord.Interaction):
     bad = {}
     for board in boards:
         for pid, kind in client.queue_snapshot(board).items():
-            if kind in ("queue", "lobby"):
+            if kind == "queue":
                 bad[(board.channel_id, pid)] = kind
     client.queue_watches[key] = {"channel_id": interaction.channel_id, "seen": dict(bad)}
     lines = client.queue_report(boards, with_channels=True)
     if lines:
-        text = "\u26A0\uFE0F **Someone is queuing or in menu:**\n" + "\n".join(lines)
+        text = "\u26A0\uFE0F **Someone is queuing:**\n" + "\n".join(lines)
     else:
-        text = "\u2705 **Nobody is queuing or in menu in any channel.**"
+        text = "\u2705 **Nobody is queuing in any channel.**"
     text += ("\n\U0001F514 **Queue alerts for every channel are ON.** I will ping you in this "
-             "channel when anyone, in any channel, starts queuing or gets in menu. Use "
+             "channel when anyone, in any channel, starts queuing. Use "
              "/queueall again to turn them off.")
     await interaction.response.send_message(text[:1900], ephemeral=True)
 
