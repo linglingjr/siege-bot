@@ -42,6 +42,15 @@ who is tracked, so share it carefully; /web reset:True makes a new link and the 
 working. On Railway: Settings > Networking > Generate Domain. Optional settings: WEB_BASE_URL (the
 site address, if /web says it is not set up) and WEB_PORT (only used when Railway gives no PORT).
 
+BACKUPS: every 3 hours the bot copies tracked.json into a "backups" folder next to it (inside
+DATA_DIR, so on Railway it lives on your volume) and keeps the newest 20. A copy is only made when
+the list has players in it and is different from the last copy, so an empty list can never push
+out a good backup. If tracked.json is ever missing, empty of data or unreadable when the bot
+starts, the newest good backup is put back by itself. Optional: set BACKUP_CHANNEL_ID (a PRIVATE
+channel's ID) and the bot also posts the file there once a day, which is a copy that lives outside
+Railway. /backup saves one now. /restore puts a backup back (attach a downloaded file to restore
+from the Discord copy, or use it with nothing attached for the newest backup on the server).
+
 Boards are independent: every channel has its own list of players, its own message and its own
 buttons. The same player can be tracked in several channels. The bot still sends only ONE Ubisoft
 presence request per round, for every player on every board combined (each player once).
@@ -88,8 +97,9 @@ Type these in the channel you want to use:
     /setslotlimit role user [channel] -> OWNER ONLY: sets who a channel belongs to AND gives them
                              that slot role, so old channels get locked at once
     /setup                -> OWNER ONLY: creates the 5/10/15/20 Slots roles and links them
-    /slotrefresh          -> OWNER ONLY: deletes every message of THIS channel's board and posts
-                             it again, fresh and up to date (use it if a message got deleted)
+    /slotrefresh          -> OWNER ONLY: clears EVERY message in THIS channel (pinned ones stay) and
+                             posts the board again, fresh and up to date. The bot needs Manage
+                             Messages and Read Message History in the channel.
     /ticket               -> OWNER ONLY (needs ALERT_USER_ID): opens a box where you paste a fresh
                              ticket from your browser. The bot saves it to ticket.txt and resumes
                              at once, with no redeploy. Nothing is posted in the channel.
@@ -152,6 +162,7 @@ import os
 import random
 import re
 import secrets
+import shutil
 import sys
 import time
 import uuid
@@ -185,6 +196,9 @@ SEED_FILE = os.path.join(DATA_DIR, "ticket_seed.txt")  # fingerprint (not the ti
 REMEMBER_FILE = os.path.join(DATA_DIR, "remember.txt")  # the long-lived "remember me" ticket
 TICKET_CHECK_GAP = 10  # seconds between checks of ticket.txt while waiting for a fresh one
 
+BACKUP_DIR = os.path.join(DATA_DIR, "backups")   # rotating copies of tracked.json
+BACKUP_EVERY = 3 * 3600   # seconds between backups
+BACKUP_KEEP = 20          # how many backups are kept
 NAME_LOOKUP_URL = "https://public-ubiservices.ubi.com/v3/profiles"
 
 RELOGIN_GAP = 600         # seconds; the bot never starts a login more often than this
@@ -738,6 +752,80 @@ def local_time_text(ts):
     return moment.strftime("%I:%M %p %Z").lstrip("0")
 
 
+# ---------- backups of tracked.json ----------
+def backup_files():
+    """The backup files, oldest first."""
+    try:
+        names = sorted(n for n in os.listdir(BACKUP_DIR)
+                       if n.startswith("tracked-") and n.endswith(".json"))
+    except OSError:
+        return []
+    return [os.path.join(BACKUP_DIR, n) for n in names]
+
+
+def has_players(data):
+    """True when a loaded tracked.json holds at least one tracked player."""
+    return isinstance(data, dict) and any(
+        isinstance(b, dict) and b.get("players") for b in (data.get("boards") or []))
+
+
+def make_backup():
+    """Copies tracked.json into the backups folder. Returns the new file's path, or None when
+    there was nothing to do (no players, unreadable, or the same as the newest backup)."""
+    try:
+        with open(DATA_FILE, "rb") as f:
+            raw = f.read()
+        data = json.loads(raw.decode("utf-8"))
+    except (OSError, ValueError):
+        return None
+    if not has_players(data):
+        return None
+    files = backup_files()
+    if files:
+        try:
+            with open(files[-1], "rb") as f:
+                if f.read() == raw:
+                    return None
+        except OSError:
+            pass
+    try:
+        os.makedirs(BACKUP_DIR, exist_ok=True)
+        path = os.path.join(BACKUP_DIR, "tracked-" + datetime.now().strftime("%Y%m%d-%H%M%S") + ".json")
+        with open(path, "wb") as f:
+            f.write(raw)
+        for old in backup_files()[:-BACKUP_KEEP]:
+            os.remove(old)
+        return path
+    except OSError:
+        print(sp.stamp() + "  Could not save a backup of tracked.json (check DATA_DIR).")
+        return None
+
+
+def restore_latest_backup_if_needed():
+    """If tracked.json is missing, empty or unreadable, puts the newest good backup back.
+    A file that is fine but simply has nobody in it is left alone (you may have cleared it)."""
+    try:
+        with open(DATA_FILE, "r", encoding="utf-8") as f:
+            json.load(f)
+        return False
+    except (OSError, ValueError):
+        pass
+    for path in reversed(backup_files()):
+        try:
+            with open(path, "r", encoding="utf-8") as f:
+                data = json.load(f)
+        except (OSError, ValueError):
+            continue
+        if has_players(data):
+            try:
+                shutil.copyfile(path, DATA_FILE)
+            except OSError:
+                return False
+            print(sp.stamp() + "  tracked.json was missing or unreadable. Restored it from a backup.")
+            return True
+    return False
+
+
 class Board:
     """One status message in one channel, with its own list of players.
 
@@ -985,6 +1073,7 @@ class SiegeBot(discord.Client):
         self.web_runner = None
         self.render_locks = {}     # channel id -> lock, so one board is never redrawn twice at once
         self.autoroles = {}        # guild id -> list of role ids given to new members
+        self.last_discord_backup = 0.0
         # automatic login (only used when UBI_EMAIL and UBI_PASSWORD are set)
         self.email = ""
         self.password = ""
@@ -1274,6 +1363,64 @@ class SiegeBot(discord.Client):
         except Exception as e:      # the bot keeps working even if the website cannot start
             print(sp.stamp() + "  Could not start the web page (" + type(e).__name__ + ").")
 
+    async def send_backup_copy(self, force=False):
+        """Posts a copy of tracked.json in the BACKUP_CHANNEL_ID channel (at most once a day
+        unless force). Returns True if it was posted."""
+        value = os.environ.get("BACKUP_CHANNEL_ID", "").strip()
+        if not value.isdigit():
+            return False
+        if not force and time.time() - self.last_discord_backup < 86400:
+            return False
+
+        def read():
+            with open(DATA_FILE, "rb") as f:
+                return f.read()
+        try:
+            raw = await asyncio.to_thread(read)
+            data = json.loads(raw.decode("utf-8"))
+        except (OSError, ValueError):
+            return False
+        if not has_players(data):
+            return False
+        name = "tracked-" + datetime.now().strftime("%Y%m%d-%H%M") + ".json"
+        try:
+            channel = self.get_channel(int(value)) or await self.fetch_channel(int(value))
+            await channel.send(
+                "Backup of the tracked list. To restore it, download the file and use /restore "
+                "with it attached. Keep this channel private.",
+                file=discord.File(io.BytesIO(raw), filename=name),
+                allowed_mentions=discord.AllowedMentions.none())
+        except discord.HTTPException:
+            print(sp.stamp() + "  Could not post the backup in the backup channel.")
+            return False
+        self.last_discord_backup = time.time()
+        return True
+
+    async def backup_loop(self):
+        """Every few hours: saves a backup of tracked.json (and posts the daily Discord copy)."""
+        await self.wait_until_ready()
+        while True:
+            try:
+                path = await asyncio.to_thread(make_backup)
+                if path:
+                    print(sp.stamp() + "  Saved a backup of the tracked list.")
+                await self.send_backup_copy()
+            except Exception as e:      # never let this loop die
+                print(sp.stamp() + "  Backup failed (" + type(e).__name__ + ").")
+            await asyncio.sleep(BACKUP_EVERY)
+
+    async def reload_from_disk(self):
+        """Throws away what is in memory and loads tracked.json again (used by /restore)."""
+        self.boards.clear()
+        self.presence.clear()
+        self.queue_watches.clear()
+        self.server_caps.clear()
+        self.autoroles.clear()
+        self.legacy = []
+        self.load()
+        await self.render_all(force=True)
+        self.wake.set()
+
     async def theme_loop(self):
         """Picks a new random board colour every 24 hours (and on the very first start)."""
         await self.wait_until_ready()
@@ -1357,6 +1504,7 @@ class SiegeBot(discord.Client):
             print(sp.stamp() + "  Could not make a backup of tracked.json.")
 
     def load(self):
+        restore_latest_backup_if_needed()
         print(sp.stamp() + "  Data folder: " + DATA_DIR + "  (tracked.json "
               + ("found, " + str(os.path.getsize(DATA_FILE)) + " bytes"
                  if os.path.exists(DATA_FILE) else "NOT found") + ")")
@@ -1473,6 +1621,7 @@ class SiegeBot(discord.Client):
         asyncio.create_task(self.limit_loop())
         asyncio.create_task(self.theme_loop())
         asyncio.create_task(self.start_web())
+        asyncio.create_task(self.backup_loop())
 
     async def sync_commands(self, guild):
         self.tree.copy_global_to(guild=guild)
@@ -2737,7 +2886,7 @@ async def tracking(interaction: discord.Interaction):
 
 
 @client.tree.command(name="slotrefresh",
-                     description="Owner only: delete and re-post this channel's status board")
+                     description="Owner only: clear this channel and post its status board again")
 @app_commands.default_permissions(manage_guild=True)
 @app_commands.guild_only()
 async def slotrefresh(interaction: discord.Interaction):
@@ -2756,11 +2905,39 @@ async def slotrefresh(interaction: discord.Interaction):
         await interaction.followup.send("I could not reach this channel.", ephemeral=True)
         return
     board.limit = await client.limit_for_owner(board)     # re-check locked / unlocked players
-    await client.delete_board_messages(channel, board)    # remove every remaining message
+
+    # Clear every message in the channel (pinned messages are kept), then post the board fresh.
+    # The board's lock stops the bot from posting new board messages while this runs.
+    cleared = None
+    perms = channel.permissions_for(channel.guild.me) if getattr(channel, "guild", None) else None
+    lock = client.render_locks.setdefault(board.channel_id, asyncio.Lock())
+    async with lock:
+        if perms is not None and perms.manage_messages and perms.read_message_history:
+            try:
+                removed = await channel.purge(limit=None, check=lambda m: not m.pinned)
+                cleared = len(removed)
+                board.message_ids = []
+                board.render_sigs = {}
+                board.safety_message_id = None
+                board.safety_sig = None
+                client.save()
+            except discord.HTTPException:
+                cleared = None
+        if cleared is None:
+            # Could not clear the channel: at least remove the bot's own board messages.
+            await client.delete_board_messages(channel, board)
+            await client.delete_safety(channel, board)
     await client.render_board(board, stopped=client.stopped_text(), force=True)  # post fresh
     client.wake.set()
-    await interaction.followup.send("Refreshed. The board was deleted and posted again.",
-                                    ephemeral=True)
+    if cleared is None:
+        text = ("I could not clear the other messages. The bot needs **Manage Messages** and "
+                "**Read Message History** in this channel. The board was deleted and posted again.")
+    else:
+        text = "Cleared " + str(cleared) + " message(s) and posted the board again."
+    try:
+        await interaction.followup.send(text, ephemeral=True)
+    except discord.HTTPException:
+        pass  # a very long clean-up can outlast the 15 minutes Discord allows for a reply
 
 
 @client.tree.command(name="help", description="See your slots and the commands you can use")
@@ -2809,9 +2986,11 @@ async def help_command(interaction: discord.Interaction):
         lines.append("**/setslotlimit** `role` `user` `[channel]`: set who a channel belongs to and give them a slot role.")
         lines.append("**/setup**: create the 5/10/15/20 Slots roles and link them.")
         lines.append("**/ticket**: paste a fresh Ubisoft ticket.")
-        lines.append("**/slotrefresh**: delete and re-post this channel's board.")
+        lines.append("**/slotrefresh**: clear this channel (pinned messages stay) and post its board again.")
         lines.append("**/untrackall**: stop tracking everyone in this channel.")
         lines.append("**/queueall**: turn queue alerts for every channel on or off.")
+        lines.append("**/backup**: save a backup of the tracked list now.")
+        lines.append("**/restore** `[file]`: put a backup back (attach a downloaded backup file, or leave empty for the newest).")
         lines.append("**/servers**: list the servers the bot is in and who is approved.")
         lines.append("**/approve** `server_id` `[slots]`: approve a server, with an optional total player cap.")
         lines.append("**/unapprove** `server_id`: remove a server's approval and leave it.")
@@ -3321,6 +3500,87 @@ async def autorole(interaction: discord.Interaction, role: Optional[str] = None)
                  "MEMBERS_INTENT with the value on in Railway.")
     await interaction.response.send_message(text[:1900], ephemeral=True,
                                             allowed_mentions=discord.AllowedMentions.none())
+
+
+@client.tree.command(name="backup", description="Owner only: save a backup of the tracked list now")
+@app_commands.default_permissions(manage_guild=True)
+@app_commands.guild_only()
+async def backup_command(interaction: discord.Interaction):
+    if not client.is_owner(interaction.user.id):
+        await interaction.response.send_message("Only the bot owner can use this.", ephemeral=True)
+        return
+    await interaction.response.defer(ephemeral=True)
+    path = await asyncio.to_thread(make_backup)
+    text = ("Saved a new backup. " if path else
+            "Nothing new to save: the newest backup is already up to date (or nobody is tracked). ")
+    text += str(len(backup_files())) + " backup(s) are kept on the server."
+    if os.environ.get("BACKUP_CHANNEL_ID", "").strip().isdigit():
+        sent = await client.send_backup_copy(force=True)
+        text += (" A copy was posted in the backup channel." if sent
+                 else " I could not post a copy in the backup channel.")
+    await interaction.followup.send(text[:1900], ephemeral=True)
+
+
+@client.tree.command(name="restore",
+                     description="Owner only: put a backup of the tracked list back")
+@app_commands.describe(file="A backup file downloaded from the backup channel (leave empty to use the newest backup on the server)")
+@app_commands.default_permissions(manage_guild=True)
+@app_commands.guild_only()
+async def restore_command(interaction: discord.Interaction,
+                          file: Optional[discord.Attachment] = None):
+    if not client.is_owner(interaction.user.id):
+        await interaction.response.send_message("Only the bot owner can use this.", ephemeral=True)
+        return
+    await interaction.response.defer(ephemeral=True)
+    raw = None
+    if file is not None:
+        if file.size > 5 * 1024 * 1024:
+            await interaction.followup.send("That file is too big to be a backup.", ephemeral=True)
+            return
+        try:
+            raw = await file.read()
+        except discord.HTTPException:
+            await interaction.followup.send("I could not download that file.", ephemeral=True)
+            return
+        source = "the file you attached"
+    else:
+        for path in reversed(backup_files()):
+            try:
+                with open(path, "rb") as f:
+                    candidate = f.read()
+                if has_players(json.loads(candidate.decode("utf-8"))):
+                    raw = candidate
+                    break
+            except (OSError, ValueError):
+                continue
+        source = "the newest backup on the server"
+    if raw is None:
+        await interaction.followup.send("I found no backup to restore.", ephemeral=True)
+        return
+    try:
+        data = json.loads(raw.decode("utf-8"))
+    except (ValueError, UnicodeDecodeError):
+        data = None
+    if not isinstance(data, dict) or not isinstance(data.get("boards"), list):
+        await interaction.followup.send(
+            "That does not look like a tracked list backup. Nothing was changed.", ephemeral=True)
+        return
+    # Keep what is there now, just in case, then swap the file in and load it.
+    try:
+        if os.path.exists(DATA_FILE):
+            shutil.copyfile(DATA_FILE, DATA_FILE + ".before-restore")
+        with open(DATA_FILE + ".new", "wb") as f:
+            f.write(raw)
+        os.replace(DATA_FILE + ".new", DATA_FILE)
+    except OSError:
+        await interaction.followup.send(
+            "I could not write the file (check DATA_DIR). Nothing was changed.", ephemeral=True)
+        return
+    await client.reload_from_disk()
+    players = sum(len(b.players) for b in client.boards.values())
+    await interaction.followup.send(
+        "Restored from " + source + ": " + str(len(client.boards)) + " board(s), "
+        + str(players) + " player(s).", ephemeral=True)
 
 
 def main():
