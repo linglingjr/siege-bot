@@ -1710,16 +1710,14 @@ class SiegeBot(discord.Client):
                                   description="I cannot tell if it is safe to queue right now.",
                                   colour=0x808080)
             return embed, ("paused",)
-        lines, unknown = self.queue_lines(board, self.queue_snapshot(board))
+        lines, _ = self.queue_lines(board, self.queue_snapshot(board))
         if lines:
             embed = discord.Embed(title="\U0001F534 NOT SAFE TO QUEUE",
                                   description="\n".join(lines), colour=0xE02B2B)
         else:
             embed = discord.Embed(title="\U0001F7E2 SAFE TO QUEUE",
                                   description="Nobody is queuing.", colour=0x2ECC71)
-        if unknown:
-            embed.set_footer(text="Could not see " + str(len(unknown)) + " player(s)")
-        return embed, (embed.title, tuple(lines), len(unknown))
+        return embed, (embed.title, tuple(lines))
 
     async def update_safety(self, board, channel):
         """Keeps ONE safe / not safe embed as the last message of the channel. It is edited when
@@ -3044,8 +3042,6 @@ async def queue_command(interaction: discord.Interaction):
         text = "\U0001F534 **NOT SAFE TO QUEUE!**\n" + "\n".join(lines)
     else:
         text = "\U0001F7E2 **SAFE TO QUEUE.** Nobody is queuing."
-    if unknown:
-        text += "\n-# Could not see: " + ", ".join(unknown)
     text += ("\n\U0001F514 **Queue alerts are ON.** I will ping you here if anyone starts queuing. "
              "Use /queue again to turn them off.")
     await interaction.response.send_message(text[:1900], ephemeral=True)
