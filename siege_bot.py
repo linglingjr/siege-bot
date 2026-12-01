@@ -1230,8 +1230,6 @@ class SiegeBot(discord.Client):
             state = "blocked" if skipped else "empty"
         elif any(k in ("queue", "lobby") for k in kinds):
             state = "unsafe"
-        elif all(k == "unknown" for k in kinds):
-            state = "unknown"
         else:
             state = "safe"
         return {"state": state, "sections": sections}
@@ -1563,10 +1561,6 @@ class SiegeBot(discord.Client):
             lines.append("\u26D4 **Tracking stopped.** " + stopped)
         if not rows:
             lines.append("Nobody is being tracked. Use /track to add someone.")
-        elif page == 0:
-            lines.append("-# Updates about every " + str(self.poll) + "s  \u00B7  Unknown does not mean "
-                         "offline. Privacy settings can hide status."
-                         + ("  \u00B7  Page 1/" + str(len(pages)) if len(pages) > 1 else ""))
         if locked and page == 0:
             lines.append("\U0001F512 " + str(len(locked)) + " player(s) locked: this channel is "
                          "capped to " + str(board.limit) + " slots. Please " + upgrade_text())
@@ -1728,10 +1722,6 @@ class SiegeBot(discord.Client):
         if lines:
             embed = discord.Embed(title="\U0001F534 NOT SAFE to queue",
                                   description="\n".join(lines), colour=0xE02B2B)
-        elif snap and all(k == "unknown" for k in snap.values()):
-            embed = discord.Embed(title="\u26AA Checking...",
-                                  description="I cannot see anyone's status yet.",
-                                  colour=0x808080)
         else:
             embed = discord.Embed(title="\U0001F7E2 SAFE to queue",
                                   description="Nobody tracked here is queuing or in menu.",
