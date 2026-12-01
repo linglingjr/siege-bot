@@ -81,6 +81,10 @@ Type these in the channel you want to use:
                              it off. With no role it lists the autoroles. Needs the Server Members
                              Intent: turn it on in the Discord developer portal (Bot tab) AND set
                              MEMBERS_INTENT=on in Railway. The bot's own role must sit above the role.
+    /setannounce channel_id -> (needs Manage Server) sets the channel that /announce posts to
+                             (one announcement channel per server, saved in tracked.json)
+    /announce message [title] -> (needs Manage Server) posts your message as an embed in the
+                             announcement channel. Type \n in the message for a new line.
     /servers              -> OWNER ONLY: lists every server the bot is in, whether it is approved,
                              and how many players it has tracked
     /approve server_id [slots] -> OWNER ONLY: approves a server (find its ID with /servers).
@@ -1073,6 +1077,7 @@ class SiegeBot(discord.Client):
         self.web_runner = None
         self.render_locks = {}     # channel id -> lock, so one board is never redrawn twice at once
         self.autoroles = {}        # guild id -> list of role ids given to new members
+        self.announce_channels = {}  # guild id -> announcement channel id (set with /setannounce)
         self.last_discord_backup = 0.0
         # automatic login (only used when UBI_EMAIL and UBI_PASSWORD are set)
         self.email = ""
@@ -1416,6 +1421,7 @@ class SiegeBot(discord.Client):
         self.queue_watches.clear()
         self.server_caps.clear()
         self.autoroles.clear()
+        self.announce_channels.clear()
         self.legacy = []
         self.load()
         await self.render_all(force=True)
@@ -1551,6 +1557,13 @@ class SiegeBot(discord.Client):
                         self.autoroles[int(gid)] = [int(i) for i in ids]
                     except (ValueError, TypeError):
                         pass
+            saved_announce = data.get("announce")
+            if isinstance(saved_announce, dict):
+                for gid, cid in saved_announce.items():
+                    try:
+                        self.announce_channels[int(gid)] = int(cid)
+                    except (ValueError, TypeError):
+                        pass
             saved_servers = data.get("servers")
             if isinstance(saved_servers, dict):
                 for gid, slots in saved_servers.items():
@@ -1596,6 +1609,7 @@ class SiegeBot(discord.Client):
                 "theme": {"accent": list(THEME["accent"]), "since": THEME["since"]},
                 "web_owner_token": self.web_owner_token,
                 "autoroles": {str(g): ids for g, ids in self.autoroles.items() if ids},
+                "announce": {str(g): c for g, c in self.announce_channels.items()},
                 "slot_roles": {str(rid): slots for rid, slots in SAVED_SLOT_ROLES.items()},
                 "boards": [{"channel_id": b.channel_id, "message_ids": b.message_ids,
                             "owner_id": b.owner_id,
@@ -2973,6 +2987,8 @@ async def help_command(interaction: discord.Interaction):
     lines.append("**/tracking**: list who is tracked in this channel and how many slots are used.")
     lines.append("**/queue**: turn queue alerts on or off. Pings you if someone starts queuing.")
     lines.append("**/autorole** `role`: give new members a role automatically (run again to turn it off). Needs Manage Roles.")
+    lines.append("**/announce** `message` `[title]`: post an embedded announcement. Needs Manage Server.")
+    lines.append("**/setannounce** `channel_id`: choose the announcement channel.")
     lines.append("**/web**: get a private web page link with a live safe / not safe status and a bell sound.")
     lines.append("**/help**: show this message.")
     lines.append("")
@@ -3500,6 +3516,68 @@ async def autorole(interaction: discord.Interaction, role: Optional[str] = None)
                  "MEMBERS_INTENT with the value on in Railway.")
     await interaction.response.send_message(text[:1900], ephemeral=True,
                                             allowed_mentions=discord.AllowedMentions.none())
+
+
+@client.tree.command(name="setannounce",
+                     description="Set the channel that /announce posts to")
+@app_commands.describe(channel_id="The announcement channel's ID (or paste a #channel mention)")
+@app_commands.default_permissions(manage_guild=True)
+@app_commands.guild_only()
+async def setannounce(interaction: discord.Interaction, channel_id: str):
+    digits = re.sub(r"\D", "", channel_id)      # works with a plain ID or a <#id> mention
+    if not digits:
+        await interaction.response.send_message("That is not a channel ID.", ephemeral=True)
+        return
+    channel = interaction.guild.get_channel(int(digits))
+    if not isinstance(channel, (discord.TextChannel, discord.Thread)):
+        await interaction.response.send_message(
+            "I could not find a text channel with that ID in this server.", ephemeral=True)
+        return
+    perms = channel.permissions_for(interaction.guild.me)
+    if not (perms.view_channel and perms.send_messages and perms.embed_links):
+        await interaction.response.send_message(
+            "I need **View Channel**, **Send Messages** and **Embed Links** in "
+            + channel.mention + ". Fix that, then run /setannounce again.", ephemeral=True)
+        return
+    client.announce_channels[interaction.guild_id] = channel.id
+    client.save()
+    await interaction.response.send_message(
+        "Announcements will be posted in " + channel.mention + ".", ephemeral=True)
+
+
+@client.tree.command(name="announce",
+                     description="Post an embedded announcement in the announcement channel")
+@app_commands.describe(message="What to announce (type \\n for a new line)",
+                       title="Optional title (default: Announcement)")
+@app_commands.default_permissions(manage_guild=True)
+@app_commands.guild_only()
+async def announce(interaction: discord.Interaction, message: str,
+                   title: Optional[str] = None):
+    cid = client.announce_channels.get(interaction.guild_id)
+    if cid is None:
+        await interaction.response.send_message(
+            "No announcement channel is set. Use **/setannounce** first.", ephemeral=True)
+        return
+    channel = interaction.guild.get_channel(cid)
+    if channel is None:
+        await interaction.response.send_message(
+            "The announcement channel no longer exists. Use **/setannounce** to pick a new one.",
+            ephemeral=True)
+        return
+    embed = discord.Embed(title=(title or "Announcement")[:256],
+                          description=message.replace("\\n", "\n")[:4000],
+                          colour=discord.Colour.from_rgb(*THEME["accent"]),
+                          timestamp=discord.utils.utcnow())
+    embed.set_footer(text="Announced by " + interaction.user.display_name)
+    try:
+        await channel.send(embed=embed, allowed_mentions=discord.AllowedMentions.none())
+    except discord.HTTPException:
+        await interaction.response.send_message(
+            "I could not post in " + channel.mention + ". Check my permissions there.",
+            ephemeral=True)
+        return
+    await interaction.response.send_message("Announcement sent to " + channel.mention + ".",
+                                            ephemeral=True)
 
 
 @client.tree.command(name="backup", description="Owner only: save a backup of the tracked list now")
