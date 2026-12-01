@@ -612,6 +612,31 @@ def activity_lines(status, kind):
     return parts[0].upper(), " \u00B7 ".join(parts[1:]).upper()
 
 
+LAST_SEEN_LABEL = {"match": "in match", "queue": "queuing", "lobby": "in menu"}
+
+
+def short_age(seconds):
+    """Seconds -> 'just now', '12m ago', '3h ago' or '2d ago'."""
+    secs = int(max(0, seconds))
+    if secs < 60:
+        return "just now"
+    minutes = secs // 60
+    if minutes < 60:
+        return str(minutes) + "m ago"
+    hours = minutes // 60
+    if hours < 24:
+        return str(hours) + "h ago"
+    return str(hours // 24) + "d ago"
+
+
+def last_seen_text(st):
+    """'Last seen in menu 12m ago' for a player whose status is unknown right now."""
+    kind, at = st.get("seen_kind"), st.get("seen_at")
+    if kind not in LAST_SEEN_LABEL or not at:
+        return "Not seen yet"
+    return "Last seen " + LAST_SEEN_LABEL[kind] + " " + short_age(time.time() - at)
+
+
 def paste_avatar(img, x, y, size, row, avatar_cache, radius):
     """Puts a player's rounded profile picture (or a letter tile if there is none) on the image."""
     data = get_avatar(row["pid"], avatar_cache)
@@ -670,14 +695,11 @@ def draw_tile(img, d, x0, y0, row, avatar_cache):
     d.rounded_rectangle([tx, y0 + 50, tx + chip_w, y0 + 72], radius=11,
                         fill=blend(colour, row_bg, 0.28))
     d.text((tx + chip_w // 2, y0 + 61), label, fill=colour, font=chip_font, anchor="mm")
-    if row["time"]:
-        d.text((x0 + TILE_W - 16, y0 + 61), row["time"], fill=GREY, font=get_font(13),
-               anchor="rm")
 
     if locked:
         line, line_colour = "Slot locked. Upgrade to unlock", GREY
     elif row["kind"] in ("unknown", "wait"):
-        line, line_colour = "Activity unavailable", GREY
+        line, line_colour = row.get("seen") or "Activity unavailable", GREY
     else:
         line = row["big"] + ((" \u00B7 " + row["small"]) if row["small"] else "")
         line_colour = SOFT
@@ -981,6 +1003,12 @@ class SiegeBot(discord.Client):
 
     def status_for(self, pid):
         return self.presence.get(pid) or {"status": None, "since": time.time(), "checked": None}
+
+    def seen_sig(self, pid):
+        """The 'last seen' text for a player whose status is unknown ('' for everyone else), so
+        the board redraws when that text changes."""
+        st = self.status_for(pid)
+        return last_seen_text(st) if classify(st["status"]) in ("unknown", "wait") else ""
 
     def all_pids(self):
         """Every ACTIVE tracked player on every board (locked ones are skipped), each one once,
@@ -1523,13 +1551,13 @@ class SiegeBot(discord.Client):
         for pid, p in pages[page]:
             if pid in locked:
                 rows.append({"pid": pid, "name": p["name"], "kind": "locked", "big": "",
-                             "small": "", "time": ""})
+                             "small": "", "seen": ""})
                 continue
             st = self.status_for(pid)
             kind = classify(st["status"])
             big, small = activity_lines(st["status"], kind)
             rows.append({"pid": pid, "name": p["name"], "kind": kind, "big": big, "small": small,
-                         "time": local_time_text(st["since"]) if st["status"] else ""})
+                         "seen": last_seen_text(st) if kind in ("unknown", "wait") else ""})
         lines = []
         if stopped:
             lines.append("\u26D4 **Tracking stopped.** " + stopped)
@@ -1842,7 +1870,8 @@ class SiegeBot(discord.Client):
         for index, page in enumerate(pages):
             sig = (stopped, len(pages), board.limit if locked else None, tuple(THEME["accent"]),
                    tuple((pid, p["name"], self.status_for(pid)["status"],
-                          int(self.status_for(pid)["since"]), len(p["notify"]), pid in locked)
+                          int(self.status_for(pid)["since"]), len(p["notify"]), pid in locked,
+                          self.seen_sig(pid))
                          for pid, p in page))
             have = index < len(board.message_ids)
             if have and board.render_sigs.get(index) == sig and not force:
@@ -2253,6 +2282,9 @@ class SiegeBot(discord.Client):
                     st["status"] = status
                     st["since"] = now
                     print(sp.stamp() + "  " + self.name_for(pid) + ": " + status)
+                if classify(status) not in ("unknown", "wait"):
+                    st["seen_at"] = now
+                    st["seen_kind"] = classify(status)
                 st["checked"] = now
             # Pick up name changes: one player is rechecked every NAME_CHECK_GAP seconds.
             if time.time() - self.last_name_check >= NAME_CHECK_GAP:
