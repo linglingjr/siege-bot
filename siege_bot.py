@@ -553,12 +553,12 @@ HEAD_COLOUR = (255, 59, 59)   # red
 WHITE = (250, 244, 244)
 SOFT = (210, 188, 188)
 GREY = (128, 110, 112)
-ACCENT = (230, 40, 50)        # main red
+ACCENT = (64, 140, 255)       # default board colour (blue)
 TILE_BG = (64, 24, 30)        # letter tile when there is no profile picture
-STATE_COLOUR = {"match": (255, 64, 80), "queue": (255, 184, 0), "lobby": (60, 220, 130),
+STATE_COLOUR = {"match": (176, 124, 255), "queue": (255, 184, 0), "lobby": (60, 220, 130),
                 "unknown": (128, 110, 112), "wait": (128, 110, 112), "locked": (96, 92, 94)}
 STATE_LABEL = {"match": "in match", "queue": "queuing", "lobby": "in lobby",
-               "unknown": "unknown", "wait": "waiting", "locked": "locked"}
+               "unknown": "offline", "wait": "waiting", "locked": "locked"}
 FONT_FILES = {
     False: ("/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
             "/usr/share/fonts/dejavu/DejaVuSans.ttf", "DejaVuSans.ttf", "arial.ttf"),
@@ -569,7 +569,7 @@ FONT_FILES = {
 
 
 THEME_EVERY = 86400   # seconds: the board colour changes every 24 hours
-THEME_PALETTE = [(230, 40, 50), (255, 122, 24), (255, 64, 160), (155, 89, 255), (64, 140, 255),
+THEME_PALETTE = [(255, 122, 24), (255, 64, 160), (155, 89, 255), (64, 140, 255),
                  (0, 200, 220), (20, 200, 160), (130, 220, 40), (220, 50, 220), (100, 100, 255)]
 THEME = {"accent": ACCENT, "since": 0.0}    # today's board colour and when it was picked
 
@@ -655,6 +655,64 @@ def last_seen_text(st):
     return "Last seen " + LAST_SEEN_LABEL[kind] + " " + short_age(time.time() - at)
 
 
+STATE_ORDER = {"queue": 0, "lobby": 1, "match": 2}   # queuing players are listed first
+OFFLINE_DELAY = 90    # seconds an 'unknown' status must last before a player counts as offline
+
+
+def display_kind(st):
+    """The state used for sorting and counting: queue / lobby / match / unknown (= offline).
+    A brief 'unknown' (for example between a match and the menu) keeps the previous state, so
+    a player does not jump to the bottom and back."""
+    kind = classify(st["status"])
+    if kind in ("unknown", "wait"):
+        last = st.get("last_kind")
+        if last and time.time() - st["since"] < OFFLINE_DELAY:
+            return last
+        return "unknown"
+    return kind
+
+
+def sort_key(pid, is_locked):
+    """Queuing first, then lobby, then in match, then offline (most recently seen first),
+    then locked slots. Players in the same group keep the order they were added."""
+    if is_locked:
+        return (2, 0, 0)
+    st = client.status_for(pid)
+    kind = display_kind(st)
+    if kind == "unknown":
+        return (1, 0, -(st.get("seen_at") or 0))
+    return (0, STATE_ORDER[kind], 0)
+
+
+def kind_age(st):
+    """How long a player has been in their current state, like '3m' or '1h 15m'. It is kept
+    coarse so the picture is only redrawn every few minutes. '' when offline or unknown."""
+    if classify(st["status"]) in ("unknown", "wait"):
+        return ""
+    exact = st.get("age_exact", True)
+    mins = int(max(0, time.time() - st.get("kind_since", st["since"])) // 60)
+    if mins < 1:
+        return "<1m" if exact else ""
+    if mins < 10:
+        text = str(mins) + "m"
+    elif mins < 60:
+        text = str(mins // 5 * 5) + "m"
+    else:
+        hours, rest = divmod(mins, 60)
+        rest = rest // 15 * 15
+        text = str(hours) + "h" + ((" " + str(rest) + "m") if rest else "")
+    return text if exact else text + "+"
+
+
+def board_summary(board):
+    """'2 queuing \u00B7 3 lobby \u00B7 4 match \u00B7 1 offline' for a board's active players."""
+    counts = {"queue": 0, "lobby": 0, "match": 0, "unknown": 0}
+    for pid in board.active_pids():
+        counts[display_kind(client.status_for(pid))] += 1
+    words = (("queue", "queuing"), ("lobby", "lobby"), ("match", "match"), ("unknown", "offline"))
+    return " \u00B7 ".join(str(counts[k]) + " " + w for k, w in words if counts[k])
+
+
 def paste_avatar(img, x, y, size, row, avatar_cache, radius):
     """Puts a player's rounded profile picture (or a letter tile if there is none) on the image."""
     data = get_avatar(row["pid"], avatar_cache)
@@ -668,8 +726,8 @@ def paste_avatar(img, x, y, size, row, avatar_cache, radius):
         tile = Image.new("RGB", (size, size), blend(THEME["accent"], BG, 0.25))
         ImageDraw.Draw(tile).text((size // 2, size // 2), row["name"][:1].upper(),
                                   fill=WHITE, font=get_font(int(size * 0.48), True), anchor="mm")
-    if row["kind"] == "locked":
-        tile = tile.convert("L").convert("RGB")      # greyed-out picture for a locked player
+    if row["kind"] in ("locked", "unknown", "wait"):
+        tile = tile.convert("L").convert("RGB")      # greyed-out picture for locked / offline players
     mask = Image.new("L", (size, size), 0)
     ImageDraw.Draw(mask).rounded_rectangle([0, 0, size - 1, size - 1], radius=radius, fill=255)
     img.paste(tile, (x, y), mask)
@@ -705,7 +763,9 @@ def draw_tile(img, d, x0, y0, row, avatar_cache):
 
     tx = x0 + 100
     name_font = fit_font(d, row["name"], 22, TILE_W - 100 - 16, bold=True)
-    d.text((tx, y0 + 16), row["name"], fill=GREY if locked else WHITE, font=name_font)
+    offline = row["kind"] in ("unknown", "wait")
+    d.text((tx, y0 + 16), row["name"],
+           fill=GREY if locked else ((160, 142, 144) if offline else WHITE), font=name_font)
 
     label = STATE_LABEL[row["kind"]].upper()
     chip_font = get_font(13, True)
@@ -713,6 +773,9 @@ def draw_tile(img, d, x0, y0, row, avatar_cache):
     d.rounded_rectangle([tx, y0 + 50, tx + chip_w, y0 + 72], radius=11,
                         fill=blend(colour, row_bg, 0.28))
     d.text((tx + chip_w // 2, y0 + 61), label, fill=colour, font=chip_font, anchor="mm")
+    if row.get("age") and not locked and not offline:
+        d.text((tx + chip_w + 10, y0 + 61), "for " + row["age"], fill=SOFT,
+               font=get_font(13), anchor="lm")
 
     if locked:
         line, line_colour = "Slot locked. Upgrade to unlock", GREY
@@ -727,19 +790,36 @@ def draw_tile(img, d, x0, y0, row, avatar_cache):
            font=fit_font(d, line, 16, TILE_W - 40, bold=False))
 
 
-def build_board_image(rows, avatar_cache):
-    """Draws the status board (a grid of player tiles) and returns PNG bytes.
-    Runs in a worker thread. One column for 1-2 players, two columns for more."""
+HEADER_H = 54
+
+
+def build_board_image(rows, avatar_cache, header=None):
+    """Draws the status board (an optional header plus a grid of player tiles) and returns PNG
+    bytes. Runs in a worker thread. One column for 1-2 players, two columns for more.
+    header: (title, summary text, updated time text) or None."""
     count = len(rows)
     cols = 1 if count <= 2 else 2
     nrows = -(-count // cols)
     width = PAD * 2 + cols * TILE_W + (cols - 1) * GAP
-    height = PAD * 2 + nrows * TILE_H + (nrows - 1) * GAP
+    top = HEADER_H if header else 0
+    height = PAD * 2 + top + nrows * TILE_H + (nrows - 1) * GAP
     img = Image.new("RGB", (width, height), BG)
     d = ImageDraw.Draw(img)
+    if header:
+        title, summary, updated = header
+        small = get_font(12)
+        uw = int(d.textlength(updated, font=small))
+        d.text((width - PAD - 10 - uw, PAD + 9), updated, fill=GREY, font=small)
+        d.text((PAD + 10, PAD + 5), title,
+               fill=WHITE, font=fit_font(d, title, 20, width - 2 * PAD - 20 - uw - 12, bold=True))
+        d.text((PAD + 10, PAD + 30), summary, fill=SOFT,
+               font=fit_font(d, summary, 13, width - 2 * PAD - 20))
+        d.rounded_rectangle([PAD + 10, PAD + HEADER_H - 9, width - PAD - 10, PAD + HEADER_H - 8],
+                            radius=1, fill=blend(THEME["accent"], BG, 0.6))
     for i, row in enumerate(rows):
         r, c = divmod(i, cols)
-        draw_tile(img, d, PAD + c * (TILE_W + GAP), PAD + r * (TILE_H + GAP), row, avatar_cache)
+        draw_tile(img, d, PAD + c * (TILE_W + GAP), PAD + top + r * (TILE_H + GAP), row,
+                  avatar_cache)
     out = io.BytesIO()
     img.save(out, format="PNG")
     return out.getvalue()
@@ -857,7 +937,8 @@ class Board:
 
     def pages(self):
         """The players split into pages of PAGE_SIZE: a list of lists of (profile id, entry)."""
-        items = list(self.players.items())
+        locked = self.locked_pids()
+        items = sorted(self.players.items(), key=lambda it: sort_key(it[0], it[0] in locked))
         return [items[i:i + PAGE_SIZE] for i in range(0, len(items), PAGE_SIZE)] or [[]]
 
     def locked_pids(self):
@@ -1553,6 +1634,8 @@ class SiegeBot(discord.Client):
                     if len(colour) == 3 and all(0 <= v <= 255 for v in colour):
                         THEME["accent"] = colour
                         THEME["since"] = float(saved_theme["since"])
+                        if colour not in THEME_PALETTE:
+                            THEME["since"] = 0.0     # an old colour (like red): pick a new one at start-up
                 except (KeyError, ValueError, TypeError):
                     pass
             saved_autoroles = data.get("autoroles")
@@ -1713,9 +1796,9 @@ class SiegeBot(discord.Client):
         await self.sync_commands(guild)
 
     # ---------- the boards ----------
-    async def message_parts(self, board, page=0, stopped=""):
+    async def message_parts(self, board, page=0, stopped="", pages=None):
         """Returns (text, picture bytes or None) for one page (one message) of a board."""
-        pages = board.pages()
+        pages = pages or board.pages()
         locked = board.locked_pids()
         rows = []
         for pid, p in pages[page]:
@@ -1727,7 +1810,8 @@ class SiegeBot(discord.Client):
             kind = classify(st["status"])
             big, small = activity_lines(st["status"], kind)
             rows.append({"pid": pid, "name": p["name"], "kind": kind, "big": big, "small": small,
-                         "seen": last_seen_text(st) if kind in ("unknown", "wait") else ""})
+                         "seen": last_seen_text(st) if kind in ("unknown", "wait") else "",
+                         "age": kind_age(st)})
         lines = []
         if stopped:
             lines.append("\u26D4 **Tracking stopped.** " + stopped)
@@ -1738,12 +1822,18 @@ class SiegeBot(discord.Client):
                          "capped to " + str(board.limit) + " slots. Please " + upgrade_text())
         png = None
         if rows:
-            png = await asyncio.to_thread(build_board_image, rows, self.avatars)
+            header = None
+            if page == 0:
+                name = getattr(self.get_channel(board.channel_id), "name", None)
+                header = (("#" + name) if name else "Status board",
+                          board_summary(board) or "Nobody active",
+                          "Updated " + local_time_text(time.time()))
+            png = await asyncio.to_thread(build_board_image, rows, self.avatars, header)
         return "\n".join(lines)[:1900], png
 
-    def make_view(self, board, page=0):
+    def make_view(self, board, page=0, pages=None):
         """The bell buttons for one page (None when that page has nobody on it)."""
-        players = board.pages()[page]
+        players = (pages or board.pages())[page]
         if not players:
             return None
         locked = board.locked_pids()
@@ -2013,17 +2103,18 @@ class SiegeBot(discord.Client):
             sig = (stopped, len(pages), board.limit if locked else None, tuple(THEME["accent"]),
                    tuple((pid, p["name"], self.status_for(pid)["status"],
                           int(self.status_for(pid)["since"]), len(p["notify"]), pid in locked,
-                          self.seen_sig(pid))
-                         for pid, p in page))
+                          self.seen_sig(pid), kind_age(self.status_for(pid)))
+                         for pid, p in page),
+                   board_summary(board) if index == 0 else "")
             have = index < len(board.message_ids)
             if have and board.render_sigs.get(index) == sig and not force:
                 continue
-            text, png = await self.message_parts(board, index, stopped)
+            text, png = await self.message_parts(board, index, stopped, pages)
 
             def files():
                 return [discord.File(io.BytesIO(png), filename="status.png")] if png else []
 
-            view = self.make_view(board, index)
+            view = self.make_view(board, index, pages)
             try:
                 if have:
                     try:
@@ -2418,6 +2509,9 @@ class SiegeBot(discord.Client):
                         if prev_kind is not None:
                             if new_kind == "queue" and prev_kind != "queue":
                                 pings.append((pid, "queue"))
+                        if prev_kind != new_kind:
+                            st["kind_since"] = now
+                            st["age_exact"] = prev_kind is not None   # first look since start-up = "at least"
                         st["last_kind"] = new_kind
                     st["status"] = status
                     st["since"] = now
