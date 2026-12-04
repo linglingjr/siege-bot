@@ -1368,14 +1368,16 @@ class SiegeBot(discord.Client):
         except Exception as e:      # the bot keeps working even if the website cannot start
             print(sp.stamp() + "  Could not start the web page (" + type(e).__name__ + ").")
 
-    async def send_backup_copy(self, force=False):
-        """Posts a copy of tracked.json in the BACKUP_CHANNEL_ID channel (at most once a day
-        unless force). Returns True if it was posted."""
-        value = os.environ.get("BACKUP_CHANNEL_ID", "").strip()
+    async def send_backup_copy(self, force=False, channel_id=None):
+        """Posts tracked.json (every board in every server) in the backup channel.
+        Returns (True, "") or (False, the reason it did not post)."""
+        value = str(channel_id or os.environ.get("BACKUP_CHANNEL_ID", "")).strip()
         if not value.isdigit():
-            return False
+            return False, ("No backup channel is set. Use /backup with the channel option, "
+                           "or set BACKUP_CHANNEL_ID.")
         if not force and time.time() - self.last_discord_backup < 86400:
-            return False
+            return False, ""
+        self.save()      # make sure the file on disk is up to date first
 
         def read():
             with open(DATA_FILE, "rb") as f:
@@ -1384,22 +1386,25 @@ class SiegeBot(discord.Client):
             raw = await asyncio.to_thread(read)
             data = json.loads(raw.decode("utf-8"))
         except (OSError, ValueError):
-            return False
+            return False, "I could not read tracked.json."
         if not has_players(data):
-            return False
+            return False, "Nobody is tracked yet, so there is nothing to back up."
         name = "tracked-" + datetime.now().strftime("%Y%m%d-%H%M") + ".json"
         try:
             channel = self.get_channel(int(value)) or await self.fetch_channel(int(value))
             await channel.send(
-                "Backup of the tracked list. To restore it, download the file and use /restore "
-                "with it attached. Keep this channel private.",
+                "Backup of the tracked list (all servers). To restore it, download the file and "
+                "use /restore with it attached. Keep this channel private.",
                 file=discord.File(io.BytesIO(raw), filename=name),
                 allowed_mentions=discord.AllowedMentions.none())
+        except discord.Forbidden:
+            return False, ("I need **View Channel, Send Messages and Attach Files** in <#"
+                           + value + ">.")
         except discord.HTTPException:
             print(sp.stamp() + "  Could not post the backup in the backup channel.")
-            return False
+            return False, "I could not post in that channel. Check the channel ID."
         self.last_discord_backup = time.time()
-        return True
+        return True, ""
 
     async def backup_loop(self):
         """Every few hours: saves a backup of tracked.json (and posts the daily Discord copy)."""
@@ -3580,22 +3585,31 @@ async def announce(interaction: discord.Interaction, message: str,
                                             ephemeral=True)
 
 
-@client.tree.command(name="backup", description="Owner only: save a backup of the tracked list now")
+@client.tree.command(name="backup",
+                     description="Owner only: post a backup of every tracked player (all servers)")
+@app_commands.describe(channel="Where to post it (leave blank to use BACKUP_CHANNEL_ID)")
 @app_commands.default_permissions(manage_guild=True)
 @app_commands.guild_only()
-async def backup_command(interaction: discord.Interaction):
+async def backup_command(interaction: discord.Interaction,
+                         channel: Optional[discord.TextChannel] = None):
     if not client.is_owner(interaction.user.id):
         await interaction.response.send_message("Only the bot owner can use this.", ephemeral=True)
         return
     await interaction.response.defer(ephemeral=True)
-    path = await asyncio.to_thread(make_backup)
-    text = ("Saved a new backup. " if path else
-            "Nothing new to save: the newest backup is already up to date (or nobody is tracked). ")
-    text += str(len(backup_files())) + " backup(s) are kept on the server."
-    if os.environ.get("BACKUP_CHANNEL_ID", "").strip().isdigit():
-        sent = await client.send_backup_copy(force=True)
-        text += (" A copy was posted in the backup channel." if sent
-                 else " I could not post a copy in the backup channel.")
+    client.save()
+    await asyncio.to_thread(make_backup)       # also keeps a copy on the server
+    ok, why = await client.send_backup_copy(force=True,
+                                            channel_id=channel.id if channel else None)
+    boards = list(client.boards.values())
+    players = sum(len(b.players) for b in boards)
+    servers = len({client.board_guild_id(b) for b in boards})
+    if ok:
+        target = channel.id if channel else os.environ.get("BACKUP_CHANNEL_ID", "").strip()
+        text = ("\u2705 Backed up **" + str(players) + " player(s)** on " + str(len(boards))
+                + " board(s) across " + str(servers) + " server(s). The file was posted in <#"
+                + str(target) + ">.")
+    else:
+        text = "\u274C Backup not posted. " + why
     await interaction.followup.send(text[:1900], ephemeral=True)
 
 
