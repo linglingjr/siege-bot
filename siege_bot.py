@@ -211,6 +211,7 @@ MAX_LOGIN_FAILURES = 3    # failed logins in a row, then automatic login is swit
 EARLY_REFUSAL = 300       # a ticket from a login that is refused within this many seconds counts as a failed login
 RENEW_EVERY = 5400        # seconds; renew the ticket proactively (every 90 minutes)
 NAME_CHECK_GAP = 30       # seconds between name checks (one player per check, rotating)
+RENDER_GAP = 30           # seconds: each board is edited at most this often (Discord rate limits)
 SAFETY_REPOST_GAP = 15    # seconds; the safe/not safe message moves back to the bottom at most this often
 
 # ---------- slot limits ----------
@@ -685,17 +686,15 @@ def sort_key(pid, is_locked):
 
 
 def kind_age(st):
-    """How long a player has been in their current state, like '3m' or '1h 15m'. It is kept
-    coarse so the picture is only redrawn every few minutes. '' when offline or unknown."""
+    """How long a player has been in their current state, like '<5m', '25m' or '1h 15m'. It is
+    kept coarse (5-minute steps) so the picture is not redrawn all the time. '' when offline."""
     if classify(st["status"]) in ("unknown", "wait"):
         return ""
     exact = st.get("age_exact", True)
     mins = int(max(0, time.time() - st.get("kind_since", st["since"])) // 60)
-    if mins < 1:
-        return "<1m" if exact else ""
-    if mins < 10:
-        text = str(mins) + "m"
-    elif mins < 60:
+    if mins < 5:
+        return "<5m" if exact else ""
+    if mins < 60:
         text = str(mins // 5 * 5) + "m"
     else:
         hours, rest = divmod(mins, 60)
@@ -932,6 +931,7 @@ class Board:
         self.safety_message_id = None   # the green / red 'safe to queue' message
         self.safety_sig = None
         self.safety_posted = 0.0
+        self.last_edit = 0.0            # when this board was last edited
         self.guild_id = None            # the server this channel is in
         self.web_token = None           # secret part of this channel's web page link
 
@@ -2099,6 +2099,8 @@ class SiegeBot(discord.Client):
                 pass  # already gone, or no permission: not a problem
             self.save()
 
+        gap_ok = force or time.time() - board.last_edit >= RENDER_GAP
+        edited = False
         for index, page in enumerate(pages):
             sig = (stopped, len(pages), board.limit if locked else None, tuple(THEME["accent"]),
                    tuple((pid, p["name"], self.status_for(pid)["status"],
@@ -2109,6 +2111,8 @@ class SiegeBot(discord.Client):
             have = index < len(board.message_ids)
             if have and board.render_sigs.get(index) == sig and not force:
                 continue
+            if have and not gap_ok:
+                continue      # changed, but this board was edited a moment ago: next round picks it up
             text, png = await self.message_parts(board, index, stopped, pages)
 
             def files():
@@ -2134,6 +2138,7 @@ class SiegeBot(discord.Client):
                     self.save()
                     print(sp.stamp() + "  Posted an extra status message (page " + str(index + 1) + ").")
                 board.render_sigs[index] = sig
+                edited = True
             except discord.Forbidden:
                 print(sp.stamp() + "  No permission to post or edit a status message.")
                 if not have:
@@ -2143,6 +2148,8 @@ class SiegeBot(discord.Client):
                 if not have:
                     break
 
+        if edited:
+            board.last_edit = time.time()
         await self.update_safety(board, channel)
 
     async def render_all(self, stopped=None, force=False):
