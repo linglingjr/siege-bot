@@ -104,6 +104,9 @@ Type these in the channel you want to use:
     /slotrefresh          -> OWNER ONLY: clears EVERY message in THIS channel (pinned ones stay) and
                              posts the board again, fresh and up to date. The bot needs Manage
                              Messages and Read Message History in the channel.
+    /slotrefreshall [clear] -> OWNER ONLY: redraws the status board in EVERY channel at once (use it
+                             when some boards did not update). With clear:True it also deletes the
+                             other messages in each channel first (pinned ones stay)
     /ticket               -> OWNER ONLY (needs ALERT_USER_ID): opens a box where you paste a fresh
                              ticket from your browser. The bot saves it to ticket.txt and resumes
                              at once, with no redeploy. Nothing is posted in the channel.
@@ -3146,6 +3149,64 @@ async def slotrefresh(interaction: discord.Interaction):
         pass  # a very long clean-up can outlast the 15 minutes Discord allows for a reply
 
 
+@client.tree.command(name="slotrefreshall",
+                     description="Owner only: refresh the status board in every channel")
+@app_commands.describe(clear="Also delete every other message in each channel first (pinned messages stay)")
+@app_commands.default_permissions(manage_guild=True)
+@app_commands.guild_only()
+async def slotrefreshall(interaction: discord.Interaction, clear: bool = False):
+    if not client.is_owner(interaction.user.id):
+        await interaction.response.send_message("Only the bot owner can use this.", ephemeral=True)
+        return
+    boards = list(client.boards.values())
+    if not boards:
+        await interaction.response.send_message("Nothing is tracked in any channel yet.",
+                                                ephemeral=True)
+        return
+    await interaction.response.defer(ephemeral=True)
+    done, problems = 0, []
+    for board in boards:
+        try:
+            board.limit = await client.limit_for_owner(board)     # re-check locked / unlocked players
+            if clear:
+                channel = client.get_channel(board.channel_id) or await client.fetch_channel(board.channel_id)
+                perms = (channel.permissions_for(channel.guild.me)
+                         if getattr(channel, "guild", None) else None)
+                lock = client.render_locks.setdefault(board.channel_id, asyncio.Lock())
+                async with lock:
+                    if perms is not None and perms.manage_messages and perms.read_message_history:
+                        await channel.purge(limit=None, check=lambda m: not m.pinned)
+                        board.message_ids = []
+                        board.safety_message_id = None
+                        client.save()
+                    else:
+                        await client.delete_board_messages(channel, board)
+                        await client.delete_safety(channel, board)
+            board.render_sigs = {}          # forget what was drawn, so every message is redrawn
+            board.safety_sig = None
+            board.last_edit = 0.0
+            await client.render_board(board, stopped=client.stopped_text(), force=True)
+            pages = board.pages()
+            if (len(board.message_ids) >= len(pages)
+                    and all(i in board.render_sigs for i in range(len(pages)))):
+                done += 1
+            else:
+                problems.append(board.channel_id)
+        except Exception as e:      # one broken channel must not stop the others
+            print(sp.stamp() + "  /slotrefreshall: a channel failed (" + type(e).__name__ + ").")
+            problems.append(board.channel_id)
+    client.wake.set()
+    text = "Refreshed **" + str(done) + " of " + str(len(boards)) + "** board(s)."
+    if problems:
+        text += ("\nCould not refresh: " + ", ".join("<#" + str(c) + ">" for c in problems)
+                 + "\nCheck the bot has View Channel, Send Messages, Attach Files and Embed Links "
+                 "there.")
+    try:
+        await interaction.followup.send(text[:1900], ephemeral=True)
+    except discord.HTTPException:
+        pass  # a very long refresh can outlast the 15 minutes Discord allows for a reply
+
+
 @client.tree.command(name="help", description="See your slots and the commands you can use")
 @app_commands.guild_only()
 async def help_command(interaction: discord.Interaction):
@@ -3195,6 +3256,7 @@ async def help_command(interaction: discord.Interaction):
         lines.append("**/setup**: create the 5/10/15/20 Slots roles and link them.")
         lines.append("**/ticket**: paste a fresh Ubisoft ticket.")
         lines.append("**/slotrefresh**: clear this channel (pinned messages stay) and post its board again.")
+        lines.append("**/slotrefreshall**: redraw the status board in every channel (add `clear` to also clear each channel first).")
         lines.append("**/untrackall**: stop tracking everyone in this channel.")
         lines.append("**/queueall**: turn queue alerts for every channel on or off.")
         lines.append("**/backup**: save a backup of the tracked list now.")
