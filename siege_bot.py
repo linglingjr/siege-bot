@@ -997,7 +997,13 @@ class Board:
         """Players past the limit (the newest ones), as a set of profile ids."""
         if self.limit is None:
             return set()
-        return set(list(self.players)[self.limit:])
+        # Players the bot owner added ("by_owner") never use up a slot and are never locked.
+        counted = [pid for pid, p in self.players.items() if not p.get("by_owner")]
+        return set(counted[self.limit:])
+
+    def slots_used(self):
+        """How many of this channel's slots are used (players added by the bot owner are free)."""
+        return sum(1 for p in self.players.values() if not p.get("by_owner"))
 
     def active_pids(self):
         """Players inside the limit, oldest first."""
@@ -1593,7 +1599,8 @@ class SiegeBot(discord.Client):
                     except (ValueError, TypeError):
                         pass
                 board.players[pid] = {"name": str(item.get("name") or "Tracked player")[:40],
-                                      "notify": notify, "custom": bool(item.get("custom"))}
+                                      "notify": notify, "custom": bool(item.get("custom")),
+                                      "by_owner": bool(item.get("by_owner"))}
                 self.ensure_status(pid)
             except (KeyError, ValueError, TypeError):
                 continue
@@ -1759,6 +1766,7 @@ class SiegeBot(discord.Client):
                             "web_token": b.web_token,
                             "players": [{"profile_id": pid, "name": p["name"],
                                          "custom": bool(p.get("custom")),
+                                         "by_owner": bool(p.get("by_owner")),
                                          "notify": sorted(p["notify"])}
                                         for pid, p in b.players.items()]}
                            for b in self.boards.values()]}
@@ -2712,12 +2720,19 @@ async def track(interaction: discord.Interaction, player: str, name: Optional[st
         limit = limit_from_roles({role.id for role in getattr(interaction.user, "roles", [])})
     else:
         limit = None
-    used = len(board.players) if board else 0
+    used = board.slots_used() if board else 0
+    # Bot owner override: in someone else's limited channel the owner can still add players.
+    # They do not use up that person's slots, and the channel is told the owner added them.
+    owner_override = bool(user_is_owner and board is not None and limit is not None
+                          and board.owner_id not in (None, interaction.user.id))
+    if owner_override:
+        limit = None
     if limit is not None and used >= limit:
         await interaction.followup.send(slot_notice(used, limit), ephemeral=True)
         return
     cap = client.server_cap(interaction.guild_id)
-    if cap is not None and client.guild_player_count(interaction.guild_id) >= cap:
+    if cap is not None and not owner_override \
+            and client.guild_player_count(interaction.guild_id) >= cap:
         await interaction.followup.send(
             "This server has used all " + str(cap) + " of its tracking slots (added up over all "
             "its channels). Ask the bot owner for more.", ephemeral=True)
@@ -2789,7 +2804,8 @@ async def track(interaction: discord.Interaction, player: str, name: Optional[st
     display = display or ("Player " + pid[:8])
     client.ensure_status(pid)
     # "custom" = you typed the name yourself, so it is never replaced by the automatic name updates.
-    entry = {"name": display, "notify": set(), "custom": bool((name or "").strip())}
+    entry = {"name": display, "notify": set(), "custom": bool((name or "").strip()),
+             "by_owner": owner_override}
 
     if board is None:
         # First player in this channel: post this channel's own status message.
@@ -2823,12 +2839,30 @@ async def track(interaction: discord.Interaction, player: str, name: Optional[st
     client.save()
     await client.render_board(board)
     client.wake.set()
+    if owner_override:
+        await announce_owner_added(interaction.channel, board, [display])
+        await interaction.followup.send(
+            "Owner has added " + display + " for <@" + str(board.owner_id) + ">. It does not use "
+            "up one of their slots.", ephemeral=True)
+        return
     note = ""
     if board.limit is not None:
-        note = " (" + str(min(len(board.players), board.limit)) + "/" + str(board.limit) + " slots used)"
+        note = " (" + str(min(board.slots_used(), board.limit)) + "/" + str(board.limit) + " slots used)"
     await interaction.followup.send(
         "Added " + display + " to the status message in <#" + str(channel_id) + ">." + note,
         ephemeral=True)
+
+
+async def announce_owner_added(channel, board, names):
+    """A short public note in the channel (no pings): the bot owner added players for the
+    channel's owner, and they do not use any of that person's slots."""
+    who = ("<@" + str(board.owner_id) + ">") if board.owner_id else "this channel"
+    text = ("\U0001F451 The bot owner added **" + ", ".join(names)[:300] + "** for " + who
+            + ". This does not use up any of your slots.")
+    try:
+        await channel.send(text, allowed_mentions=discord.AllowedMentions.none())
+    except discord.HTTPException:
+        pass  # no permission to post a note: the player was still added
 
 
 def find_tracked(board, text):
@@ -2910,11 +2944,16 @@ async def trackall(interaction: discord.Interaction, players: str):
         working.owner_id = interaction.user.id
         working.limit = limit
         working.guild_id = interaction.guild_id
-    if limit is not None and len(working.players) >= limit:
-        await interaction.followup.send(slot_notice(len(working.players), limit), ephemeral=True)
+    # Bot owner override (see /track): free players in someone else's limited channel.
+    owner_override = bool(user_is_owner and board is not None and limit is not None
+                          and board.owner_id not in (None, interaction.user.id))
+    if owner_override:
+        limit = None
+    if limit is not None and working.slots_used() >= limit:
+        await interaction.followup.send(slot_notice(working.slots_used(), limit), ephemeral=True)
         return
 
-    cap = client.server_cap(interaction.guild_id)
+    cap = None if owner_override else client.server_cap(interaction.guild_id)
     guild_used = client.guild_player_count(interaction.guild_id) if cap is not None else 0
     if cap is not None and guild_used >= cap:
         await interaction.followup.send(
@@ -2926,7 +2965,7 @@ async def trackall(interaction: discord.Interaction, players: str):
     problem = ""
     for index, text in enumerate(names):
         if (len(working.players) >= MAX_PLAYERS
-                or (limit is not None and len(working.players) >= limit)
+                or (limit is not None and working.slots_used() >= limit)
                 or (cap is not None and guild_used + len(added) >= cap)):
             no_room.append(text)
             continue
@@ -2984,7 +3023,8 @@ async def trackall(interaction: discord.Interaction, players: str):
                 pass
         display = display or ("Player " + pid[:8])
         client.ensure_status(pid)
-        working.players[pid] = {"name": display, "notify": set(), "custom": False}
+        working.players[pid] = {"name": display, "notify": set(), "custom": False,
+                                "by_owner": owner_override}
         added.append(display)
 
     if added:
@@ -3011,7 +3051,11 @@ async def trackall(interaction: discord.Interaction, players: str):
         client.wake.set()
 
     lines = []
-    if added:
+    if added and owner_override:
+        await announce_owner_added(interaction.channel, working, added)
+        lines.append("Owner has added " + str(len(added)) + " for <@" + str(working.owner_id)
+                     + ">: " + ", ".join(added) + ". They do not use up any of their slots.")
+    elif added:
         lines.append("Added " + str(len(added)) + ": " + ", ".join(added))
     if already:
         lines.append("Already tracked here: " + ", ".join(already))
@@ -3023,7 +3067,7 @@ async def trackall(interaction: discord.Interaction, players: str):
         if cap is not None and guild_used + len(added) >= cap:
             lines.append("This server's total cap is " + str(cap) + " players.")
         if limit is not None:
-            lines.append(slot_notice(len(working.players), limit))
+            lines.append(slot_notice(working.slots_used(), limit))
         else:
             lines.append("This channel's board is full (" + str(MAX_PLAYERS) + " players).")
     if problem:
@@ -3119,11 +3163,12 @@ async def tracking(interaction: discord.Interaction):
     await client.sync_board_limit(board, interaction.user)
     locked = board.locked_pids()
     text = "\n".join(("\U0001F512 " if pid in locked else "") + p["name"]
+                     + (" (added by the owner, free)" if p.get("by_owner") else "")
                      for pid, p in board.players.items())
     if board.limit is not None:
-        text += ("\n\n" + str(min(len(board.players), board.limit)) + "/" + str(board.limit)
+        text += ("\n\n" + str(min(board.slots_used(), board.limit)) + "/" + str(board.limit)
                  + " slots used")
-        notice = slot_notice(len(board.players), board.limit)
+        notice = slot_notice(board.slots_used(), board.limit)
         if notice:
             text += "\n" + notice
     text += "\n\nShown in <#" + str(board.channel_id) + ">."
