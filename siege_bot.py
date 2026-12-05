@@ -979,6 +979,7 @@ class Board:
         self.render_sigs = {}      # page number -> what that page's message last showed
         self.owner_id = None
         self.limit = None
+        self.slot_announced = False     # /setslotlimit has already posted a "slots set" message here
         self.safety_message_id = None   # the green / red 'safe to queue' message
         self.safety_sig = None
         self.safety_posted = 0.0
@@ -1630,6 +1631,7 @@ class SiegeBot(discord.Client):
         except (ValueError, TypeError, AttributeError):
             board.guild_id = None
         board.web_token = str(ref.get("web_token") or "") or None
+        board.slot_announced = bool(ref.get("slot_announced"))
         if board.channel_id in self.boards:
             # Two saved boards for one channel (can only happen with old data): keep the first.
             for mid in board.message_ids:
@@ -1764,6 +1766,7 @@ class SiegeBot(discord.Client):
                             "safety_message_id": b.safety_message_id,
                             "guild_id": self.board_guild_id(b),
                             "web_token": b.web_token,
+                            "slot_announced": b.slot_announced,
                             "players": [{"profile_id": pid, "name": p["name"],
                                          "custom": bool(p.get("custom")),
                                          "by_owner": bool(p.get("by_owner")),
@@ -3393,11 +3396,22 @@ async def setslotlimit(interaction: discord.Interaction, role: discord.Role,
         role_ok = False
 
     board.owner_id = user.id
-    client.save()
     if role_ok:
         board.limit = None if bypass else slots
     else:
         board.limit = limit_from_roles({r.id for r in user.roles})
+    # Tell the channel: "set" the first time, "updated" every time after that.
+    verb = "updated" if board.slot_announced else "set"
+    board.slot_announced = True
+    client.save()
+    amount = "to **no limit**" if board.limit is None else "to **" + str(board.limit) + "**"
+    try:
+        await target.send("\U0001F451 Owner has " + verb + " your slots " + amount + ", "
+                          + user.mention + ".",
+                          allowed_mentions=discord.AllowedMentions.none())
+        announced = True
+    except discord.HTTPException:
+        announced = False
     await client.render_board(board, stopped=client.stopped_text())
     client.wake.set()
 
@@ -3413,6 +3427,8 @@ async def setslotlimit(interaction: discord.Interaction, role: discord.Role,
                  "Their limit is " + str(board.limit) + " for now, but it may go back to their "
                  "real roles at the next check.")
     text += "\n" + str(total) + " tracked, " + str(locked) + " locked."
+    text += ("\nPosted \"" + verb + "\" in the channel." if announced
+             else "\nI could not post the notice there (check the bot can send messages).")
     await interaction.followup.send(text[:1900], ephemeral=True)
 
 
