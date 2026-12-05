@@ -192,6 +192,7 @@ AVATAR_URL = "https://ubisoft-avatars.akamaized.net/{pid}/default_146_146.png"
 NOTIFY_DELETE_AFTER = 30   # seconds before a queue ping deletes itself
 MAX_NOTIFY = 20           # people who can subscribe to one player
 MIN_GAP = 5       # seconds between Ubisoft requests, never lower
+QUERY_BATCH = 50  # Ubisoft refuses a query with more than 50 players, so bigger lists are split up
 FOLDER = os.path.dirname(os.path.abspath(__file__))
 # DATA_DIR is where ticket.txt and tracked.json live. Locally this is just the script's own
 # folder. On a host like Railway, set DATA_DIR to a mounted volume's path so both files survive
@@ -2554,7 +2555,7 @@ class SiegeBot(discord.Client):
                 await self.auto_login()
             auth, session_id, app_id = self.ubi
             try:
-                payload = await asyncio.to_thread(sp.fetch_query, ids, auth, session_id, app_id,
+                payload = await asyncio.to_thread(fetch_batched, ids, auth, session_id, app_id,
                                                   self.query_text)
             except sp.AuthError:
                 if self.login_ok_at and time.time() - self.login_ok_at < EARLY_REFUSAL:
@@ -2649,6 +2650,20 @@ class SiegeBot(discord.Client):
                     if entry and pid not in board.locked_pids() and self.board_allowed(board):
                         await self.notify_ping(board, entry, kind)
             await self.check_queue_watches()
+
+
+def fetch_batched(ids, auth, session_id, app_id, query_text):
+    """Asks Ubisoft about every player, QUERY_BATCH at a time, and joins the replies into one
+    payload. If any batch comes back with an error, that reply is returned so the caller reports it."""
+    users = []
+    for i in range(0, len(ids), QUERY_BATCH):
+        payload = sp.fetch_query(ids[i:i + QUERY_BATCH], auth, session_id, app_id, query_text)
+        if sp.graphql_error(payload):
+            return payload
+        users.extend((sp.first_operation(payload).get("data") or {}).get("users") or [])
+        if i + QUERY_BATCH < len(ids):
+            time.sleep(1)      # runs in a worker thread: a short pause between the batches
+    return {"data": {"users": users}}
 
 
 client = SiegeBot()
