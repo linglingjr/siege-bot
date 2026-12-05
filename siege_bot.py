@@ -819,6 +819,8 @@ def draw_tile(img, d, x0, y0, row, avatar_cache):
         line, line_colour = row.get("seen") or "Activity unavailable", GREY
     else:
         line = row["big"] + ((" \u00B7 " + row["small"]) if row["small"] else "")
+        if row.get("round") and "ROUND" not in line.upper():
+            line += " \u00B7 ROUND " + row["round"]
         line_colour = SOFT
     d.rounded_rectangle([x0 + 18, y0 + 86, x0 + TILE_W - 18, y0 + 87], radius=1,
                         fill=blend(colour, row_bg, 0.55))
@@ -826,13 +828,13 @@ def draw_tile(img, d, x0, y0, row, avatar_cache):
            font=fit_font(d, line, 16, TILE_W - 40, bold=False))
 
 
-HEADER_H = 54
+HEADER_H = 30
 
 
 def build_board_image(rows, avatar_cache, header=None):
-    """Draws the status board (an optional header plus a grid of player tiles) and returns PNG
-    bytes. Runs in a worker thread. One column for 1-2 players, two columns for more.
-    header: (title, summary text, updated time text) or None."""
+    """Draws the status board (an optional slim header plus a grid of player tiles) and returns
+    PNG bytes. Runs in a worker thread. One column for 1-2 players, two columns for more.
+    header: (title, summary text, updated time text) or None. Only the updated time is drawn."""
     count = len(rows)
     cols = 1 if count <= 2 else 2
     nrows = -(-count // cols)
@@ -845,11 +847,7 @@ def build_board_image(rows, avatar_cache, header=None):
         title, summary, updated = header
         small = get_font(12)
         uw = int(d.textlength(updated, font=small))
-        d.text((width - PAD - 10 - uw, PAD + 9), updated, fill=GREY, font=small)
-        d.text((PAD + 10, PAD + 5), title,
-               fill=WHITE, font=fit_font(d, title, 20, width - 2 * PAD - 20 - uw - 12, bold=True))
-        d.text((PAD + 10, PAD + 30), summary, fill=SOFT,
-               font=fit_font(d, summary, 13, width - 2 * PAD - 20))
+        d.text((width - PAD - 10 - uw, PAD + 4), updated, fill=GREY, font=small)
         d.rounded_rectangle([PAD + 10, PAD + HEADER_H - 9, width - PAD - 10, PAD + HEADER_H - 8],
                             radius=1, fill=blend(THEME["accent"], BG, 0.6))
     for i, row in enumerate(rows):
@@ -1850,7 +1848,8 @@ class SiegeBot(discord.Client):
             big, small = activity_lines(st["status"], kind)
             rows.append({"pid": pid, "name": p["name"], "kind": kind, "big": big, "small": small,
                          "seen": last_seen_text(st) if kind in ("unknown", "wait") else "",
-                         "age": kind_age(st)})
+                         "age": kind_age(st),
+                         "round": st.get("round") if kind == "match" else ""})
         lines = []
         if stopped:
             lines.append("\u26D4 **Tracking stopped.** " + stopped)
@@ -1863,10 +1862,7 @@ class SiegeBot(discord.Client):
         if rows:
             header = None
             if page == 0:
-                name = getattr(self.get_channel(board.channel_id), "name", None)
-                header = (("#" + name) if name else "Status board",
-                          board_summary(board) or "Nobody active",
-                          "Updated " + local_time_text(time.time()))
+                header = ("", "", "Updated " + local_time_text(time.time()))
             png = await asyncio.to_thread(build_board_image, rows, self.avatars, header)
         return "\n".join(lines)[:1900], png
 
@@ -2152,7 +2148,8 @@ class SiegeBot(discord.Client):
             sig = (stopped, len(pages), board.limit if locked else None, tuple(THEME["accent"]),
                    tuple((pid, p["name"], self.status_for(pid)["status"],
                           int(self.status_for(pid)["since"]), len(p["notify"]), pid in locked,
-                          self.seen_sig(pid), kind_age(self.status_for(pid)))
+                          self.seen_sig(pid), kind_age(self.status_for(pid)),
+                          self.status_for(pid).get("round"))
                          for pid, p in page),
                    board_summary(board) if index == 0 else "")
             have = index < len(board.message_ids)
@@ -2615,6 +2612,13 @@ class SiegeBot(discord.Client):
                 if classify(status) not in ("unknown", "wait"):
                     st["seen_at"] = now
                     st["seen_kind"] = classify(status)
+                # The round number: looked for anywhere in this player's presence data, because
+                # the status text itself no longer always includes it.
+                user = sp.find_user(payload, pid)
+                found_round = (re.search(r"round\s*(\d+)\s*/\s*(\d+)", json.dumps(user), re.I)
+                               if user else None)
+                st["round"] = (found_round.group(1) + "/" + found_round.group(2)
+                               if found_round else None)
                 st["checked"] = now
             # Pick up name changes: one player is rechecked every NAME_CHECK_GAP seconds.
             if time.time() - self.last_name_check >= NAME_CHECK_GAP:
