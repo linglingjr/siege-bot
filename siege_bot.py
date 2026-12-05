@@ -932,6 +932,7 @@ class Board:
         self.safety_sig = None
         self.safety_posted = 0.0
         self.last_edit = 0.0            # when this board was last edited
+        self.last_queue = frozenset()   # who was queuing the last time this board was drawn
         self.guild_id = None            # the server this channel is in
         self.web_token = None           # secret part of this channel's web page link
 
@@ -2049,6 +2050,12 @@ class SiegeBot(discord.Client):
         board.render_sigs = {}
         self.save()
 
+    def queue_set(self, board):
+        """The active players who are queuing right now. A change here is urgent: the board is
+        redrawn at once instead of waiting for the 30 second edit limit."""
+        return frozenset(pid for pid in board.active_pids()
+                         if classify(self.status_for(pid)["status"]) == "queue")
+
     async def render_board(self, board, stopped="", force=False):
         """Redraws one board. Only one redraw per board runs at a time, so two parts of the bot
         asking at once (startup, colour change, polling) never edit the same message together,
@@ -2099,7 +2106,9 @@ class SiegeBot(discord.Client):
                 pass  # already gone, or no permission: not a problem
             self.save()
 
-        gap_ok = force or time.time() - board.last_edit >= RENDER_GAP
+        queue_now = self.queue_set(board)
+        urgent = queue_now != board.last_queue      # somebody started or stopped queuing
+        gap_ok = force or urgent or time.time() - board.last_edit >= RENDER_GAP
         edited = False
         for index, page in enumerate(pages):
             sig = (stopped, len(pages), board.limit if locked else None, tuple(THEME["accent"]),
@@ -2150,13 +2159,16 @@ class SiegeBot(discord.Client):
 
         if edited:
             board.last_edit = time.time()
+            board.last_queue = queue_now
         await self.update_safety(board, channel)
 
     async def render_all(self, stopped=None, force=False):
         """Refreshes every board (each one only if it changed)."""
         if stopped is None:
             stopped = self.stopped_text()
-        for board in list(self.boards.values()):
+        boards = sorted(self.boards.values(),
+                        key=lambda b: 0 if self.queue_set(b) != b.last_queue else 1)
+        for board in boards:
             await self.render_board(board, stopped=stopped, force=force)
 
     async def render_and_matches(self):
