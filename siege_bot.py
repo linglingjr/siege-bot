@@ -214,7 +214,8 @@ MAX_LOGIN_FAILURES = 3    # failed logins in a row, then automatic login is swit
 EARLY_REFUSAL = 300       # a ticket from a login that is refused within this many seconds counts as a failed login
 RENEW_EVERY = 3000        # seconds; renew the ticket proactively (every 50 minutes)
 NAME_CHECK_GAP = 30       # seconds between name checks (one player per check, rotating)
-RENDER_GAP = 30           # seconds: each board is edited at most this often (Discord rate limits)
+RENDER_GAP = 60           # seconds: a board gets normal redraws at most this often (Discord rate limits).
+                          # A queue change (someone starts or stops queuing) ignores this and redraws at once.
 SAFETY_REPOST_GAP = 15    # seconds; the safe/not safe message moves back to the bottom at most this often
 
 # ---------- slot limits ----------
@@ -685,12 +686,26 @@ def short_age(seconds):
     return str(hours // 24) + "d ago"
 
 
+def coarse_age(seconds):
+    """Seconds -> '<10m ago', '20m ago', '3h ago' or '2d ago'. Under an hour it only changes every
+    10 minutes, so a board is not redrawn every minute just to update this text."""
+    minutes = int(max(0, seconds)) // 60
+    if minutes < 10:
+        return "<10m ago"
+    if minutes < 60:
+        return str(minutes // 10 * 10) + "m ago"
+    hours = minutes // 60
+    if hours < 24:
+        return str(hours) + "h ago"
+    return str(hours // 24) + "d ago"
+
+
 def last_seen_text(st):
-    """'Last seen in menu 12m ago' for a player whose status is unknown right now."""
+    """'Last seen in menu 20m ago' for a player whose status is unknown right now."""
     kind, at = st.get("seen_kind"), st.get("seen_at")
     if kind not in LAST_SEEN_LABEL or not at:
         return "Not seen yet"
-    return "Last seen " + LAST_SEEN_LABEL[kind] + " " + short_age(time.time() - at)
+    return "Last seen " + LAST_SEEN_LABEL[kind] + " " + coarse_age(time.time() - at)
 
 
 STATE_ORDER = {"queue": 0, "lobby": 1, "match": 2}   # queuing players are listed first
@@ -3016,10 +3031,16 @@ async def untrack(interaction: discord.Interaction, player: str):
             "I am not tracking that player in this channel. Try /tracking.", ephemeral=True)
         return
     entry = board.players.pop(pid)
-    if not board.players:
-        # Nobody left in this channel: remove this channel's message too.
-        del client.boards[board.channel_id]
-        try:
+    emptied = not board.players
+    if emptied:
+        del client.boards[board.channel_id]       # nobody left in this channel
+    client.prune_status()
+    client.save()
+    # Answer first (Discord only waits 3 seconds); the slow Discord work comes after.
+    await interaction.response.send_message("Stopped tracking " + entry["name"] + " in this channel.",
+                                            ephemeral=True)
+    try:
+        if emptied:
             channel = client.get_channel(board.channel_id) or await client.fetch_channel(board.channel_id)
             for mid in board.message_ids:
                 try:
@@ -3027,17 +3048,13 @@ async def untrack(interaction: discord.Interaction, player: str):
                 except discord.HTTPException:
                     pass  # already gone, or no permission: not a problem
             await client.delete_safety(channel, board)
-        except discord.HTTPException:
-            pass  # channel gone: not a problem
-        client.prune_status()
-        client.save()
-    else:
-        client.prune_status()
-        client.save()
-        await client.render_board(board)
-        client.wake.set()      # a locked player may have just been unlocked
-    await interaction.response.send_message("Stopped tracking " + entry["name"] + " in this channel.",
-                                            ephemeral=True)
+        else:
+            client.wake.set()      # a locked player may have just been unlocked
+            await client.render_board(board)
+    except discord.HTTPException:
+        pass  # channel gone: not a problem
+    except Exception as e:
+        print(sp.stamp() + "  /untrack cleanup failed (" + type(e).__name__ + ").")
 
 
 @client.tree.command(name="untrackall",
@@ -3053,9 +3070,13 @@ async def untrackall(interaction: discord.Interaction):
         await interaction.response.send_message("Nothing is being tracked in this channel.",
                                                 ephemeral=True)
         return
-    await interaction.response.defer(ephemeral=True)
     count = len(board.players)
     del client.boards[board.channel_id]
+    client.prune_status()
+    client.save()
+    # Answer first (Discord only waits 3 seconds); deleting the board's messages comes after.
+    await interaction.response.send_message("Stopped tracking all " + str(count)
+                                            + " player(s) in this channel.", ephemeral=True)
     try:
         channel = client.get_channel(board.channel_id) or await client.fetch_channel(board.channel_id)
         for mid in board.message_ids:
@@ -3066,10 +3087,8 @@ async def untrackall(interaction: discord.Interaction):
         await client.delete_safety(channel, board)
     except discord.HTTPException:
         pass  # channel gone: not a problem
-    client.prune_status()
-    client.save()
-    await interaction.followup.send("Stopped tracking all " + str(count)
-                                    + " player(s) in this channel.", ephemeral=True)
+    except Exception as e:
+        print(sp.stamp() + "  /untrackall cleanup failed (" + type(e).__name__ + ").")
 
 
 @client.tree.command(name="tracking", description="List the players tracked in this channel")
