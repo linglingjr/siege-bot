@@ -209,7 +209,7 @@ RELOGIN_GAP = 600         # seconds; the bot never starts a login more often tha
 NETWORK_RETRY_GAP = 60    # after a login that failed only for network/Ubisoft-busy reasons
 MAX_LOGIN_FAILURES = 3    # failed logins in a row, then automatic login is switched off
 EARLY_REFUSAL = 300       # a ticket from a login that is refused within this many seconds counts as a failed login
-RENEW_EVERY = 5400        # seconds; renew the ticket proactively (every 90 minutes)
+RENEW_EVERY = 3000        # seconds; renew the ticket proactively (every 50 minutes)
 NAME_CHECK_GAP = 30       # seconds between name checks (one player per check, rotating)
 RENDER_GAP = 30           # seconds: each board is edited at most this often (Discord rate limits)
 SAFETY_REPOST_GAP = 15    # seconds; the safe/not safe message moves back to the bottom at most this often
@@ -378,6 +378,40 @@ def save_remember(value):
         os.replace(temp, REMEMBER_FILE)
     except OSError:
         print(sp.stamp() + "  Could not save remember.txt (check DATA_DIR).")
+
+
+def ubi_extend(auth, session_id, app_id):
+    """UNTESTED: asks Ubisoft to extend the CURRENT session, using the ticket we already have.
+    No password is sent, so Ubisoft's login firewall is not involved.
+
+    Returns (authorization header value, session id). The PUT on the sessions route comes from
+    community knowledge, not from Ubisoft's published docs. Raises LoginProblem (refused=True when
+    Ubisoft answered but said no). The ticket is never printed. Runs in a worker thread."""
+    headers = {
+        "Authorization": auth,
+        "Ubi-AppId": app_id,
+        "Ubi-SessionId": session_id,
+        "Ubi-RequestedPlatformType": "uplay",
+        "Ubi-LocaleCode": "en-US",
+        "User-Agent": "Mozilla/5.0",
+        "Content-Type": "application/json",
+    }
+    try:
+        r = requests.put(sp.SESSIONS_URL, headers=sp.clean(headers), timeout=20)
+    except requests.RequestException:
+        raise LoginProblem("Could not reach Ubisoft to extend the ticket.", refused=False)
+    if r.status_code == 429 or r.status_code >= 500:
+        raise LoginProblem("Ubisoft is busy (HTTP " + str(r.status_code) + ").", refused=False)
+    if r.status_code != 200:
+        raise LoginProblem("Ubisoft would not extend the ticket (HTTP " + str(r.status_code) + ")."
+                           + sp.reply_hint(r))
+    try:
+        data = r.json()
+    except ValueError:
+        raise LoginProblem("Ubisoft sent an extension reply the bot could not read.", refused=False)
+    if not isinstance(data, dict) or not data.get("ticket"):
+        raise LoginProblem("Ubisoft's extension reply had no ticket.")
+    return "Ubi_v1 t=" + str(data["ticket"]), str(data.get("sessionId") or session_id)
 
 
 def ubi_renew(remember, app_id):
@@ -1169,6 +1203,7 @@ class SiegeBot(discord.Client):
         self.login_ok_at = 0.0     # when the current ticket came from a login (0 = it did not)
         self.login_failures = 0    # failed logins in a row
         self.login_disabled = False
+        self.extend_ok = True      # False once Ubisoft refuses to extend the ticket (needs a new one)
         self.login_error = ""
 
     # ---------- shared player info ----------
@@ -2281,7 +2316,22 @@ class SiegeBot(discord.Client):
         return bool(self.email and self.password)
 
     def can_auto_login(self):
-        return (self.has_credentials() or bool(self.remember)) and not self.login_disabled
+        if self.login_disabled and not (self.ubi is not None and self.extend_ok):
+            return False
+        return (self.has_credentials() or bool(self.remember)
+                or (self.ubi is not None and self.extend_ok))
+
+    def save_ticket_file(self, auth):
+        """Writes a renewed ticket into ticket.txt, so a restart keeps using it."""
+        try:
+            os.makedirs(DATA_DIR, exist_ok=True)
+            temp = TICKET_FILE + ".new"
+            with open(temp, "w", encoding="utf-8") as f:
+                f.write(auth)
+            os.replace(temp, TICKET_FILE)
+            self.ticket_mtime = self.ticket_file_mtime()
+        except OSError:
+            print(sp.stamp() + "  Could not save the renewed ticket to ticket.txt.")
 
     def login_app_id(self):
         """UBI_APP_ID, else the app ID inside the current ticket, else the Siege PC app ID."""
@@ -2309,6 +2359,21 @@ class SiegeBot(discord.Client):
         app_id = self.login_app_id()
         auth = session_id = None
         problem = None
+        ext_problem = None
+        if self.ubi is not None and self.extend_ok:
+            try:
+                auth, session_id = await asyncio.to_thread(ubi_extend, *self.ubi)
+                self.ubi = (auth, session_id, self.ubi[2])
+                self.save_ticket_file(auth)
+                self.login_error = ""
+                print(sp.stamp() + "  Extended the current ticket (no password needed).")
+                return True
+            except LoginProblem as e:
+                auth = session_id = None
+                ext_problem = e
+                print(sp.stamp() + "  Ticket extension failed: " + e.message)
+                if e.refused:
+                    self.extend_ok = False     # this ticket is dead; wait for a new one
         if self.remember:
             try:
                 auth, session_id, rm = await asyncio.to_thread(ubi_renew, self.remember, app_id)
@@ -2330,6 +2395,12 @@ class SiegeBot(discord.Client):
                     save_remember(rm)
             except LoginProblem as e:
                 problem = e
+        if auth is None and problem is None and ext_problem is not None:
+            # Only the extension was possible and it failed: nothing counts as a failed login.
+            self.login_error = ext_problem.message
+            if not ext_problem.refused:
+                self.last_login = time.time() - RELOGIN_GAP + NETWORK_RETRY_GAP
+            return False
         if auth is None:
             e = problem or LoginProblem("No login method available.")
             print(sp.stamp() + "  Automatic login failed: " + e.message)
@@ -2402,6 +2473,8 @@ class SiegeBot(discord.Client):
         self.ubi = (auth, session_id, app_id)
         self.ticket_mtime = self.ticket_file_mtime()
         self.login_ok_at = 0.0
+        self.extend_ok = True
+        self.last_login = 0.0      # so the first extension can run right away
         if self.waiting_for_ticket:
             await self.resume("New ticket pasted with /ticket. Resuming.")
         else:
@@ -2439,6 +2512,7 @@ class SiegeBot(discord.Client):
                         continue  # changed but still empty/placeholder/unreadable
                     self.ubi = fresh
                     self.login_ok_at = 0.0
+                    self.extend_ok = True
                     await self.resume("New ticket found in ticket.txt. Resuming.")
 
             wait_next = self.poll
