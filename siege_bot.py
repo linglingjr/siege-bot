@@ -1984,6 +1984,17 @@ class SiegeBot(discord.Client):
                 out.extend(lines)
         return out
 
+    def queue_report_all(self, boards):
+        """For /queueall: one line with everyone queuing on any of the boards. No channel names,
+        and a person tracked in several channels is listed once."""
+        names, seen = [], set()
+        for board in boards:
+            for pid, kind in self.queue_snapshot(board).items():
+                if kind == "queue" and pid not in seen:
+                    seen.add(pid)
+                    names.append(board.players[pid]["name"])
+        return ["\U0001F6A8 **Queuing:** " + ", ".join(names)] if names else []
+
     async def check_queue_watches(self):
         """Pings people who turned on /queue (or /queueall) when somebody new starts queuing."""
         if not self.queue_watches or self.waiting_for_ticket:
@@ -2003,12 +2014,14 @@ class SiegeBot(discord.Client):
             for board in boards:
                 for pid, kind in self.queue_snapshot(board).items():
                     if kind == "queue":
-                        bad[(board.channel_id, pid)] = kind
+                        # /queueall counts each person once, however many channels track them
+                        bad[(0 if scope == 0 else board.channel_id, pid)] = kind
             fresh = any(k not in watch["seen"] for k in bad)
             watch["seen"] = bad
             if not fresh:
                 continue
-            lines = self.queue_report(boards, with_channels=(scope == 0))
+            lines = (self.queue_report_all(boards) if scope == 0
+                     else self.queue_report(boards))
             text = "<@" + str(user_id) + "> \U0001F534 **NOT SAFE TO QUEUE!**\n" + "\n".join(lines)
             mentions = discord.AllowedMentions(users=[discord.Object(id=user_id)])
             try:
@@ -3624,9 +3637,9 @@ async def queueall(interaction: discord.Interaction):
     for board in boards:
         for pid, kind in client.queue_snapshot(board).items():
             if kind == "queue":
-                bad[(board.channel_id, pid)] = kind
+                bad[(0, pid)] = kind
     client.queue_watches[key] = {"channel_id": interaction.channel_id, "seen": dict(bad)}
-    lines = client.queue_report(boards, with_channels=True)
+    lines = client.queue_report_all(boards)
     if lines:
         text = "\u26A0\uFE0F **Someone is queuing:**\n" + "\n".join(lines)
     else:
