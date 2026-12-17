@@ -480,6 +480,11 @@ def exchange_ticket(auth, session_id, target_app_id):
     return "Ubi_v1 t=" + str(data["ticket"]), str(data["sessionId"])
 
 
+# What the last name lookup learned: "found", "empty" (Ubisoft answered, nobody has that name)
+# or "error" (no usable answer). Used by /checkname to tell "not found" from "could not check".
+LAST_NAME_LOOKUP = {"state": "error"}
+
+
 def lookup_profile_by_name(name, auth, session_id, app_id):
     """UNTESTED: looks up a Ubisoft username and returns (profile_id, exact_name), or None.
 
@@ -517,6 +522,7 @@ def lookup_profile_by_name(name, auth, session_id, app_id):
         raise sp.RetryLater(wait)
     if r.status_code >= 500:
         raise sp.RetryLater()
+    LAST_NAME_LOOKUP["state"] = "error"
     if r.status_code != 200:
         return None
     try:
@@ -524,8 +530,11 @@ def lookup_profile_by_name(name, auth, session_id, app_id):
     except ValueError:
         return None
     profiles = data.get("profiles") if isinstance(data, dict) else None
+    if isinstance(profiles, list) and not profiles:
+        LAST_NAME_LOOKUP["state"] = "empty"
     if not profiles or not isinstance(profiles, list):
         return None
+    LAST_NAME_LOOKUP["state"] = "empty"      # profiles came back; "found" is set below if one matches
     wanted = name.strip().lower()
     chosen = None
     for item in profiles:
@@ -539,6 +548,7 @@ def lookup_profile_by_name(name, auth, session_id, app_id):
         pid = str(uuid.UUID(str(raw_id)))
     except ValueError:
         return None
+    LAST_NAME_LOOKUP["state"] = "found"
     return pid, str(chosen.get("nameOnPlatform") or name).strip()
 
 
@@ -3360,6 +3370,7 @@ async def help_command(interaction: discord.Interaction):
         lines.append("**/queueall**: turn queue alerts for every channel on or off.")
         lines.append("**/backup**: save a backup of the tracked list now.")
         lines.append("**/restore** `[file]`: put a backup back (attach a downloaded backup file, or leave empty for the newest).")
+        lines.append("**/checkname** `name`: check if a Ubisoft username is already taken (untested).")
         lines.append("**/servers**: list the servers the bot is in and who is approved.")
         lines.append("**/approve** `server_id` `[slots]`: approve a server, with an optional total player cap.")
         lines.append("**/unapprove** `server_id`: remove a server's approval and leave it.")
@@ -3648,6 +3659,59 @@ async def queueall(interaction: discord.Interaction):
              "channel when anyone, in any channel, starts queuing. Use "
              "/queueall again to turn them off.")
     await interaction.response.send_message(text[:1900], ephemeral=True)
+
+
+@client.tree.command(name="checkname",
+                     description="Owner only: check if a Ubisoft username is already taken")
+@app_commands.describe(name="The username to check")
+@app_commands.default_permissions(manage_guild=True)
+@app_commands.guild_only()
+async def checkname(interaction: discord.Interaction, name: str):
+    if not client.is_owner(interaction.user.id):
+        await interaction.response.send_message("Only the bot owner can use this.", ephemeral=True)
+        return
+    name = name.strip()
+    if not (3 <= len(name) <= 15):
+        await interaction.response.send_message(
+            "Ubisoft usernames are 3 to 15 characters (I believe), so I will not check that one.",
+            ephemeral=True)
+        return
+    if client.ubi is None or client.waiting_for_ticket:
+        await interaction.response.send_message(
+            "Tracking is paused, so I have no working ticket: " + (client.stopped_reason or ""),
+            ephemeral=True)
+        return
+    await interaction.response.defer(ephemeral=True)
+    found, refused = None, False
+    for attempt in range(2):
+        LAST_NAME_LOOKUP["state"] = "error"
+        try:
+            found = await asyncio.to_thread(lookup_name_any_ticket, name, client.ubi)
+            refused = False
+            break
+        except sp.AuthError:
+            refused = True
+            if attempt == 0 and await client.auto_login():
+                continue
+            break
+        except sp.RetryLater:
+            await interaction.followup.send("Ubisoft is busy right now. Try again shortly.",
+                                            ephemeral=True)
+            return
+    if refused:
+        text = ("Ubisoft refused the lookup (401/403), so I cannot tell. The ticket may have "
+                "expired: use /ticket.")
+    elif found:
+        text = "\u274C **" + found[1] + "** is already taken (a Ubisoft account has that name)."
+    elif LAST_NAME_LOOKUP["state"] == "empty":
+        text = ("\u2705 Nobody has **" + name + "** right now.\nThis is NOT a guarantee you can "
+                "use it: Ubisoft can still reject a name for its own rules (blocked words, "
+                "reserved names, recently released names). Try it on Ubisoft's own page to be sure.")
+    else:
+        text = ("\u2753 I could not tell. Ubisoft's answer was not one I could read, and this lookup "
+                "is unofficial and untested. Check the Railway log line \"Name lookup answered "
+                "HTTP ...\".")
+    await interaction.followup.send(text[:1900], ephemeral=True)
 
 
 @client.tree.command(name="servers", description="Owner only: list the servers the bot is in")
