@@ -200,6 +200,8 @@ FOLDER = os.path.dirname(os.path.abspath(__file__))
 DATA_DIR = os.environ.get("DATA_DIR", "").strip() or FOLDER
 DATA_FILE = os.path.join(DATA_DIR, "tracked.json")
 TICKET_FILE = os.path.join(DATA_DIR, "ticket.txt")
+MYPLAYER_FILE = os.path.join(DATA_DIR, "myplayer.json")   # which player is "me" (see /myplayer)
+ME_PID = None    # the owner's own player (/myplayer): free (uses no slot) and shown as "(you)"
 SEED_FILE = os.path.join(DATA_DIR, "ticket_seed.txt")  # fingerprint (not the ticket) of the last UBI_AUTHORIZATION used
 REMEMBER_FILE = os.path.join(DATA_DIR, "remember.txt")  # the long-lived "remember me" ticket
 TICKET_CHECK_GAP = 10  # seconds between checks of ticket.txt while waiting for a fresh one
@@ -1009,12 +1011,14 @@ class Board:
         if self.limit is None:
             return set()
         # Players the bot owner added ("by_owner") never use up a slot and are never locked.
-        counted = [pid for pid, p in self.players.items() if not p.get("by_owner")]
+        counted = [pid for pid, p in self.players.items()
+                   if not p.get("by_owner") and pid != ME_PID]
         return set(counted[self.limit:])
 
     def slots_used(self):
         """How many of this channel's slots are used (players added by the bot owner are free)."""
-        return sum(1 for p in self.players.values() if not p.get("by_owner"))
+        return sum(1 for pid, p in self.players.items()
+                   if not p.get("by_owner") and pid != ME_PID)
 
     def active_pids(self):
         """Players inside the limit, oldest first."""
@@ -1222,6 +1226,10 @@ class SiegeBot(discord.Client):
         self.last_name_check = 0.0
         self.render_task = None    # background board redraw, so Discord rate limits never stall polling
         self.queue_watches = {}    # (channel id, user id) -> {"seen": ...} for /queue
+        self.my_player = self.load_my_player()   # {"pid", "channel_id"} or None (see /myplayer)
+        self.set_me_pid()
+        self.auto_seen = None      # None = my auto queue alert is idle; a dict = it is active
+        self.auto_idle_polls = 0   # polls in a row where I was not queuing
         self.server_caps = {}      # approved servers: guild id -> total player cap (None = no cap)
         self.web_owner_token = ""   # secret part of the all-channels web page link
         self.web_runner = None
@@ -1245,6 +1253,10 @@ class SiegeBot(discord.Client):
         if pid not in self.presence:
             self.presence[pid] = {"status": None, "since": time.time(), "checked": None}
         return self.presence[pid]
+
+    def shown_name(self, pid, p):
+        """The name as drawn on the board: your own player gets "(you)" after it."""
+        return p["name"] + " (you)" if pid == ME_PID else p["name"]
 
     def status_for(self, pid):
         return self.presence.get(pid) or {"status": None, "since": time.time(), "checked": None}
@@ -1877,13 +1889,13 @@ class SiegeBot(discord.Client):
         rows = []
         for pid, p in pages[page]:
             if pid in locked:
-                rows.append({"pid": pid, "name": p["name"], "kind": "locked", "big": "",
+                rows.append({"pid": pid, "name": self.shown_name(pid, p), "kind": "locked", "big": "",
                              "small": "", "seen": ""})
                 continue
             st = self.status_for(pid)
             kind = classify(st["status"])
             big, small = activity_lines(st["status"], kind)
-            rows.append({"pid": pid, "name": p["name"], "kind": kind, "big": big, "small": small,
+            rows.append({"pid": pid, "name": self.shown_name(pid, p), "kind": kind, "big": big, "small": small,
                          "seen": last_seen_text(st) if kind in ("unknown", "wait") else "",
                          "age": kind_age(st),
                          "round": st.get("round") if kind == "match" else ""})
@@ -2005,8 +2017,81 @@ class SiegeBot(discord.Client):
                     names.append(board.players[pid]["name"])
         return ["\U0001F6A8 **Queuing:** " + ", ".join(names)] if names else []
 
+    # ---------- automatic alert: "I am queuing, is anyone else?" ----------
+    def load_my_player(self):
+        try:
+            with open(MYPLAYER_FILE, "r", encoding="utf-8") as f:
+                data = json.load(f)
+            return {"pid": str(data["pid"]), "channel_id": int(data["channel_id"])}
+        except (OSError, ValueError, KeyError, TypeError):
+            return None
+
+    def set_me_pid(self):
+        global ME_PID
+        ME_PID = self.my_player["pid"] if self.my_player else None
+
+    def save_my_player(self):
+        self.set_me_pid()
+        try:
+            os.makedirs(DATA_DIR, exist_ok=True)
+            if self.my_player is None:
+                if os.path.exists(MYPLAYER_FILE):
+                    os.remove(MYPLAYER_FILE)
+                return
+            temp = MYPLAYER_FILE + ".new"
+            with open(temp, "w", encoding="utf-8") as f:
+                json.dump(self.my_player, f)
+            os.replace(temp, MYPLAYER_FILE)
+        except OSError:
+            print(sp.stamp() + "  Could not save myplayer.json (check DATA_DIR).")
+
+    async def check_my_queue(self):
+        """When MY player starts queuing, check everyone else and ping me if anyone is queuing
+        too. It switches itself on when I start queuing and off (after 3 polls in a row of not
+        queuing) when I stop, so there is nothing to toggle. Skipped while a manual /queueall is
+        on, so I never get two pings."""
+        me = self.my_player
+        owner = os.environ.get("ALERT_USER_ID", "").strip()
+        if me is None or not owner.isdigit() or self.waiting_for_ticket:
+            return
+        owner_id = int(owner)
+        if (0, owner_id) in self.queue_watches:
+            return
+        boards = [b for b in self.boards.values() if self.board_allowed(b)]
+        me_queuing = any(me["pid"] in b.active_pids()
+                         and classify(self.status_for(me["pid"])["status"]) == "queue"
+                         for b in boards)
+        if not me_queuing:
+            self.auto_idle_polls += 1
+            if self.auto_idle_polls >= 3:
+                self.auto_seen = None
+            return
+        self.auto_idle_polls = 0
+        if self.auto_seen is None:
+            self.auto_seen = {}              # just started queuing: report anyone already queuing
+        others = {}
+        for board in boards:
+            for pid, kind in self.queue_snapshot(board).items():
+                if kind == "queue" and pid != me["pid"]:
+                    others[pid] = board.players[pid]["name"]
+        fresh = any(pid not in self.auto_seen for pid in others)
+        self.auto_seen = {pid: True for pid in others}
+        if not fresh:
+            return
+        text = ("<@" + str(owner_id) + "> \U0001F534 **You are queuing and someone else is too!**\n"
+                "\U0001F6A8 **Queuing:** " + ", ".join(others.values()))
+        try:
+            channel = (self.get_channel(me["channel_id"])
+                       or await self.fetch_channel(me["channel_id"]))
+            await channel.send(text[:1900], delete_after=60,
+                               allowed_mentions=discord.AllowedMentions(
+                                   users=[discord.Object(id=owner_id)]))
+        except discord.HTTPException:
+            print(sp.stamp() + "  Could not post the automatic queue warning.")
+
     async def check_queue_watches(self):
         """Pings people who turned on /queue (or /queueall) when somebody new starts queuing."""
+        await self.check_my_queue()
         if not self.queue_watches or self.waiting_for_ticket:
             return
         for key, watch in list(self.queue_watches.items()):
@@ -2196,7 +2281,7 @@ class SiegeBot(discord.Client):
         edited = False
         for index, page in enumerate(pages):
             sig = (stopped, len(pages), board.limit if locked else None, tuple(THEME["accent"]),
-                   tuple((pid, p["name"], self.status_for(pid)["status"],
+                   tuple((pid, self.shown_name(pid, p), self.status_for(pid)["status"],
                           int(self.status_for(pid)["since"]), len(p["notify"]), pid in locked,
                           self.seen_sig(pid), kind_age(self.status_for(pid)),
                           self.status_for(pid).get("round"))
@@ -3190,6 +3275,7 @@ async def tracking(interaction: discord.Interaction):
     locked = board.locked_pids()
     text = "\n".join(("\U0001F512 " if pid in locked else "") + p["name"]
                      + (" (added by the owner, free)" if p.get("by_owner") else "")
+                     + (" (you, free)" if pid == ME_PID else "")
                      for pid, p in board.players.items())
     if board.limit is not None:
         text += ("\n\n" + str(min(board.slots_used(), board.limit)) + "/" + str(board.limit)
@@ -3368,6 +3454,8 @@ async def help_command(interaction: discord.Interaction):
         lines.append("**/slotrefreshall**: redraw the status board in every channel (add `clear` to also clear each channel first).")
         lines.append("**/untrackall**: stop tracking everyone in this channel.")
         lines.append("**/queueall**: turn queue alerts for every channel on or off.")
+        lines.append("**/myplayer** `name`: automatic alert: when YOU start queuing I check "
+                     "everyone else and ping you if anyone is queuing too.")
         lines.append("**/backup**: save a backup of the tracked list now.")
         lines.append("**/restore** `[file]`: put a backup back (attach a downloaded backup file, or leave empty for the newest).")
         lines.append("**/checkname** `name`: check if a Ubisoft username is already taken (untested).")
@@ -3617,6 +3705,56 @@ async def queue_command(interaction: discord.Interaction):
     text += ("\n\U0001F514 **Queue alerts are ON.** I will ping you here if anyone starts queuing. "
              "Use /queue again to turn them off.")
     await interaction.response.send_message(text[:1900], ephemeral=True)
+
+
+@client.tree.command(name="myplayer",
+                     description="Owner only: pick which tracked player is YOU for automatic queue alerts")
+@app_commands.describe(name="Your tracked name or profile ID (type off to turn this off)")
+@app_commands.default_permissions(manage_guild=True)
+@app_commands.guild_only()
+async def myplayer(interaction: discord.Interaction, name: str):
+    if not client.is_owner(interaction.user.id):
+        await interaction.response.send_message("Only the bot owner can use this.", ephemeral=True)
+        return
+    text = name.strip()
+    if text.lower() in ("off", "none", "clear"):
+        client.my_player, client.auto_seen = None, None
+        client.save_my_player()
+        client.wake.set()
+        await interaction.response.send_message(
+            "\U0001F515 Automatic queue alerts are OFF.", ephemeral=True)
+        return
+    found = None
+    wanted = text.lower()
+    for board in client.boards.values():
+        for pid, player in board.players.items():
+            if pid.lower() == wanted or player["name"].lower() == wanted:
+                found = (pid, player["name"])
+                break
+        if found:
+            break
+    if not found:
+        await interaction.response.send_message(
+            "I do not see a tracked player called \"" + text[:40] + "\". Track yourself first with "
+            "/track, then run this again.", ephemeral=True)
+        return
+    client.my_player = {"pid": found[0], "channel_id": interaction.channel_id}
+    client.auto_seen, client.auto_idle_polls = None, 0
+    client.save_my_player()
+    for board in list(client.boards.values()):
+        if found[0] in board.players:
+            try:
+                await client.sync_board_limit(board, interaction.user)
+                await client.render_board(board, force=True)
+            except Exception as e:
+                print(sp.stamp() + "  Could not redraw a board after /myplayer (" + type(e).__name__ + ").")
+    client.wake.set()
+    await interaction.response.send_message(
+        "\U0001F514 **Automatic queue alerts are ON for " + found[1] + ".** Whenever you start "
+        "queuing I will check everyone else, and ping you in THIS channel if anyone is queuing "
+        "too. It turns itself on and off, so there is nothing to toggle. You are shown as "
+        "\"(you)\" on the board and do not use up a slot. Use /myplayer off to stop it.",
+        ephemeral=True)
 
 
 @client.tree.command(name="queueall",
