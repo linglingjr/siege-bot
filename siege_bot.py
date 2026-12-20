@@ -629,7 +629,7 @@ class StatsRefused(Exception):
         self.permanent = permanent
 
 
-def fetch_stats(pids, auth, session_id, app_id):
+def fetch_stats(pids, auth, session_id, app_id, profile_id=""):
     """One request for the ranked season stats of up to STATS_BATCH players. Returns the reply
     (None = try later). Raises StatsRefused when Ubisoft says no."""
     headers = {
@@ -641,7 +641,7 @@ def fetch_stats(pids, auth, session_id, app_id):
         "User-Agent": "Mozilla/5.0",
         "Content-Type": "application/json",
     }
-    own = os.environ.get("UBI_OWN_PROFILE_ID", "").strip()
+    own = os.environ.get("UBI_OWN_PROFILE_ID", "").strip() or profile_id
     if own:
         headers["ubi-profileid"] = own
     platform_app_id = os.environ.get("UBI_PLATFORM_APP_ID", "").strip()
@@ -654,8 +654,11 @@ def fetch_stats(pids, auth, session_id, app_id):
     except requests.RequestException:
         return None
     if r.status_code in (401, 403):
-        not_json = "json" not in str(r.headers.get("Content-Type", "")).lower()
-        raise StatsRefused("HTTP " + str(r.status_code) + sp.reply_hint(r), permanent=not_json)
+        ctype = str(r.headers.get("Content-Type", "")).lower()
+        # Only a 403 with a web page (HTML) is Ubisoft's bot filter. A plain 401 just means this
+        # route did not accept the ticket as sent.
+        raise StatsRefused("HTTP " + str(r.status_code) + sp.reply_hint(r),
+                           permanent=(r.status_code == 403 and "html" in ctype))
     if r.status_code == 429 or r.status_code >= 500:
         return None
     if r.status_code != 200:
@@ -2759,8 +2762,27 @@ class SiegeBot(discord.Client):
                     continue
                 batch = due[:STATS_BATCH]
                 auth, session_id, app_id = self.ubi
+                my_id = str(sp.ticket_info(auth).get("sub") or "")
+                tries = [(auth, session_id, app_id, "your ticket")]
+                swapped = await asyncio.to_thread(exchange_ticket, auth, session_id, MAIN_AUTH_APP_ID)
+                if swapped:
+                    tries.append((swapped[0], swapped[1], MAIN_AUTH_APP_ID, "swapped ticket"))
+                payload = None
+                refusal = None
                 try:
-                    payload = await asyncio.to_thread(fetch_stats, batch, auth, session_id, app_id)
+                    for a, sid, app, label in tries:
+                        try:
+                            payload = await asyncio.to_thread(fetch_stats, batch, a, sid, app, my_id)
+                        except StatsRefused as e:
+                            if e.permanent:
+                                raise
+                            refusal = StatsRefused(label + ": " + str(e))
+                            continue
+                        refusal = None
+                        if payload is not None:
+                            break
+                    if refusal is not None:
+                        raise refusal
                 except StatsRefused as e:
                     if e.permanent:
                         self.stats_off_until = time.time() + 10 ** 9
