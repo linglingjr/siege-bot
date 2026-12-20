@@ -593,6 +593,30 @@ def classify(status):
     return "match"
 
 
+QUEUE_PREFIXES = ("looking for", "searching for", "searching", "queuing for", "queueing for",
+                  "queuing", "queueing", "in queue for", "in queue", "finding a", "finding",
+                  "find match", "matchmaking")
+
+
+def queue_mode(status):
+    """The game mode inside a queue text ('LOOKING FOR RANKED' -> 'ranked'). Returns '' when the
+    mode can't be told, and then the bot treats it as the same mode (warns, to be safe)."""
+    low = " ".join((status or "").lower().replace("-", " ").replace(":", " ").split())
+    for word in QUEUE_PREFIXES:
+        if low.startswith(word):
+            low = low[len(word):].strip()
+            break
+    for junk in ("match", "game", "playlist", "mode"):
+        if low.endswith(" " + junk):
+            low = low[: -len(junk)].strip()
+    return low
+
+
+def same_mode(mine, other):
+    a, b = queue_mode(mine), queue_mode(other)
+    return not a or not b or a == b
+
+
 # ---------- the status picture ----------
 IMG_W = 820
 HEAD_H = 60
@@ -1978,6 +2002,8 @@ class SiegeBot(discord.Client):
         QUEUING makes it unsafe; being in the menu or in a match is safe."""
         snap = {}
         for pid in board.active_pids():
+            if pid == ME_PID:
+                continue          # my own player never makes it "not safe" (I am the one queuing)
             kind = classify(self.status_for(pid)["status"])
             if kind == "queue":
                 snap[pid] = "queue"
@@ -2069,17 +2095,21 @@ class SiegeBot(discord.Client):
         self.auto_idle_polls = 0
         if self.auto_seen is None:
             self.auto_seen = {}              # just started queuing: report anyone already queuing
+        my_text = self.status_for(me["pid"])["status"]
         others = {}
         for board in boards:
             for pid, kind in self.queue_snapshot(board).items():
-                if kind == "queue" and pid != me["pid"]:
+                if (kind == "queue" and pid != me["pid"]
+                        and same_mode(my_text, self.status_for(pid)["status"])):
                     others[pid] = board.players[pid]["name"]
         fresh = any(pid not in self.auto_seen for pid in others)
         self.auto_seen = {pid: True for pid in others}
         if not fresh:
             return
+        mode = queue_mode(my_text)
         text = ("<@" + str(owner_id) + "> \U0001F534 **You are queuing and someone else is too!**\n"
-                "\U0001F6A8 **Queuing:** " + ", ".join(others.values()))
+                "\U0001F6A8 **Queuing" + ((" (" + mode.title() + ")") if mode else "") + ":** "
+                + ", ".join(others.values()))
         try:
             channel = (self.get_channel(me["channel_id"])
                        or await self.fetch_channel(me["channel_id"]))
