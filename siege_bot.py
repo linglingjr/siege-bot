@@ -617,6 +617,82 @@ def same_mode(mine, other):
     return not a or not b or a == b
 
 
+# ---------- K/D (ranked season stats) ----------
+STATS_EVERY = 600         # seconds before a player's K/D is looked up again
+STATS_BATCH = 10          # players per stats request
+STATS_URL = "https://public-ubiservices.ubi.com/v2/spaces/{space}/title/r6s/skill/full_profiles"
+
+
+class StatsRefused(Exception):
+    def __init__(self, text, permanent=False):
+        super().__init__(text)
+        self.permanent = permanent
+
+
+def fetch_stats(pids, auth, session_id, app_id):
+    """One request for the ranked season stats of up to STATS_BATCH players. Returns the reply
+    (None = try later). Raises StatsRefused when Ubisoft says no."""
+    headers = {
+        "Authorization": auth,
+        "Ubi-SessionId": session_id,
+        "Ubi-AppId": app_id,
+        "Ubi-RequestedPlatformType": "uplay",
+        "Ubi-LocaleCode": "en-US",
+        "User-Agent": "Mozilla/5.0",
+        "Content-Type": "application/json",
+    }
+    own = os.environ.get("UBI_OWN_PROFILE_ID", "").strip()
+    if own:
+        headers["ubi-profileid"] = own
+    platform_app_id = os.environ.get("UBI_PLATFORM_APP_ID", "").strip()
+    if platform_app_id:
+        headers["x-platform-appid"] = platform_app_id
+    try:
+        r = requests.get(STATS_URL.format(space=sp.SIEGE_PRIMARY_SPACE_ID),
+                         params={"platform_families": "pc", "profile_ids": ",".join(pids)},
+                         headers=sp.clean(headers), timeout=20)
+    except requests.RequestException:
+        return None
+    if r.status_code in (401, 403):
+        not_json = "json" not in str(r.headers.get("Content-Type", "")).lower()
+        raise StatsRefused("HTTP " + str(r.status_code) + sp.reply_hint(r), permanent=not_json)
+    if r.status_code == 429 or r.status_code >= 500:
+        return None
+    if r.status_code != 200:
+        raise StatsRefused("HTTP " + str(r.status_code) + sp.reply_hint(r))
+    try:
+        return r.json()
+    except ValueError:
+        return None
+
+
+def parse_kd(payload, pids):
+    """pid -> {'kd': '1.12' or '', 'record': '65W-55L'} for players found in the reply.
+    Takes the ranked board for PC when there is one. Never raises."""
+    out = {}
+    try:
+        blocks = sp.find_skill_profiles(payload)
+        for pid in pids:
+            mine = [b for b in blocks if str((b.get("profile") or {}).get("id") or "").lower() == pid.lower()]
+            if not mine and len(pids) == 1:
+                mine = blocks
+            if not mine:
+                continue
+            pc = [b for b in mine if str((b["profile"]).get("platform_family") or "pc").lower() == "pc"] or mine
+            ranked = ([b for b in pc if str(b["profile"].get("board_id") or "").lower() == "ranked"]
+                      or [b for b in pc if "ranked" in str(b["profile"].get("board_id") or "").lower()]
+                      or pc)
+            stats = ranked[0].get("season_statistics") or {}
+            kills, deaths = sp.to_int(stats.get("kills")), sp.to_int(stats.get("deaths"))
+            outcomes = stats.get("match_outcomes") or {}
+            wins, losses = sp.to_int(outcomes.get("wins")), sp.to_int(outcomes.get("losses"))
+            out[pid] = {"kd": ("%.2f" % (kills / deaths)) if deaths else "",
+                        "record": ("%dW-%dL" % (wins, losses)) if wins + losses else ""}
+    except Exception:
+        return {}
+    return out
+
+
 # ---------- the status picture ----------
 IMG_W = 820
 HEAD_H = 60
@@ -861,8 +937,15 @@ def draw_tile(img, d, x0, y0, row, avatar_cache):
     d.rounded_rectangle([tx, y0 + 50, tx + chip_w, y0 + 72], radius=11,
                         fill=blend(colour, row_bg, 0.28))
     d.text((tx + chip_w // 2, y0 + 61), label, fill=colour, font=chip_font, anchor="mm")
+    if row.get("kd") and not locked:
+        d.text((x0 + TILE_W - 18, y0 + 61), "K/D " + row["kd"], fill=WHITE,
+               font=get_font(14, True), anchor="rm")
     if row.get("age") and not locked and not offline:
-        d.text((tx + chip_w + 10, y0 + 61), "for " + row["age"], fill=SOFT,
+        age_text = "for " + row["age"]
+        if row.get("kd") and (tx + chip_w + 10 + d.textlength(age_text, font=get_font(13))
+                              > x0 + TILE_W - 18 - d.textlength("K/D " + row["kd"], font=get_font(14, True)) - 8):
+            age_text = row["age"]          # short on room: drop the word "for"
+        d.text((tx + chip_w + 10, y0 + 61), age_text, fill=SOFT,
                font=get_font(13), anchor="lm")
 
     if locked:
@@ -1245,6 +1328,9 @@ class SiegeBot(discord.Client):
         self.ticket_mtime = 0.0
         self.last_request = 0.0
         self.synced = False
+        self.stats = {}            # profile id -> {"kd", "record", "at"} (ranked season stats)
+        self.stats_off_until = 0.0
+        self.stats_shape_logged = False
         self.debug_last = {}       # profile id -> last raw presence text logged (DEBUG_PLAYER)
         self.name_cursor = 0       # which player gets the next name check
         self.last_name_check = 0.0
@@ -1406,6 +1492,9 @@ class SiegeBot(discord.Client):
         for pid in list(self.presence):
             if pid not in keep:
                 del self.presence[pid]
+        for pid in list(self.stats):
+            if pid not in keep:
+                del self.stats[pid]
 
     def stopped_text(self):
         return self.stopped_reason if self.waiting_for_ticket else ""
@@ -1831,6 +1920,7 @@ class SiegeBot(discord.Client):
         self.load()
         asyncio.create_task(self.poll_loop())
         asyncio.create_task(self.limit_loop())
+        asyncio.create_task(self.stats_loop())
         asyncio.create_task(self.theme_loop())
         asyncio.create_task(self.start_web())
         asyncio.create_task(self.backup_loop())
@@ -1922,6 +2012,7 @@ class SiegeBot(discord.Client):
             rows.append({"pid": pid, "name": self.shown_name(pid, p), "kind": kind, "big": big, "small": small,
                          "seen": last_seen_text(st) if kind in ("unknown", "wait") else "",
                          "age": kind_age(st),
+                         "kd": self.stats.get(pid, {}).get("kd", ""),
                          "round": st.get("round") if kind == "match" else ""})
         lines = []
         if stopped:
@@ -2314,7 +2405,8 @@ class SiegeBot(discord.Client):
                    tuple((pid, self.shown_name(pid, p), self.status_for(pid)["status"],
                           int(self.status_for(pid)["since"]), len(p["notify"]), pid in locked,
                           self.seen_sig(pid), kind_age(self.status_for(pid)),
-                          self.status_for(pid).get("round"))
+                          self.status_for(pid).get("round"),
+                          self.stats.get(pid, {}).get("kd", ""))
                          for pid, p in page),
                    board_summary(board) if index == 0 else "")
             have = index < len(board.message_ids)
@@ -2646,6 +2738,62 @@ class SiegeBot(discord.Client):
             print(sp.stamp() + "  New ticket pasted with /ticket. Using it from the next round.")
             self.wake.set()
         return "Saved. The bot is using the new ticket now."
+
+    async def stats_loop(self):
+        """Looks up each tracked player's ranked K/D now and then (slow, separate from the queue
+        polling). If Ubisoft refuses, K/D is simply not shown; the queue tracking is not affected."""
+        await self.wait_until_ready()
+        if os.environ.get("STATS_OFF", "").strip().lower() in ("1", "on", "true", "yes"):
+            print(sp.stamp() + "  K/D lookups are off (STATS_OFF).")
+            return
+        while True:
+            await asyncio.sleep(20)
+            try:
+                if (self.ubi is None or self.waiting_for_ticket
+                        or time.time() < self.stats_off_until):
+                    continue
+                now = time.time()
+                due = [pid for pid in self.all_pids()
+                       if now - self.stats.get(pid, {}).get("at", 0) >= STATS_EVERY]
+                if not due:
+                    continue
+                batch = due[:STATS_BATCH]
+                auth, session_id, app_id = self.ubi
+                try:
+                    payload = await asyncio.to_thread(fetch_stats, batch, auth, session_id, app_id)
+                except StatsRefused as e:
+                    if e.permanent:
+                        self.stats_off_until = time.time() + 10 ** 9
+                        print(sp.stamp() + "  K/D lookup was blocked by Ubisoft's filter (" + str(e)
+                              + "). K/D is switched off until the bot restarts.")
+                    else:
+                        self.stats_off_until = time.time() + 1800
+                        print(sp.stamp() + "  K/D lookup refused (" + str(e)[:160]
+                              + "). Trying again in 30 minutes.")
+                    continue
+                if payload is None:
+                    self.stats_off_until = time.time() + 120
+                    continue
+                found = await asyncio.to_thread(parse_kd, payload, batch)
+                if not found and not self.stats_shape_logged:
+                    self.stats_shape_logged = True
+                    print(sp.stamp() + "  K/D reply not recognised. First part of it: "
+                          + json.dumps(payload)[:1500])
+                changed = False
+                for pid in batch:
+                    old = self.stats.get(pid, {}).get("kd", "")
+                    entry = found.get(pid) or {"kd": "", "record": ""}
+                    self.stats[pid] = {"kd": entry["kd"], "record": entry["record"], "at": time.time()}
+                    changed = changed or entry["kd"] != old
+                if found and not getattr(self, "stats_ok_logged", False):
+                    self.stats_ok_logged = True
+                    print(sp.stamp() + "  K/D lookup works (" + str(len(found)) + " player(s) read).")
+                if changed:
+                    await self.render_all()
+                await asyncio.sleep(2)
+            except Exception as e:      # never let this loop die
+                print(sp.stamp() + "  K/D loop problem (" + type(e).__name__ + ").")
+                await asyncio.sleep(60)
 
     async def poll_loop(self):
         await self.wait_until_ready()
