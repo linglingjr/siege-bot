@@ -612,6 +612,27 @@ def queue_mode(status):
     return low
 
 
+def owner_modes():
+    """The game modes the OWNER's own alerts (/queue, /queueall by the owner) care about, from the
+    QUEUE_MODES setting (default: ranked flex). Returns None for 'every mode' (QUEUE_MODES=all)."""
+    raw = os.environ.get("QUEUE_MODES")
+    raw = "ranked flex" if raw is None else raw
+    modes = [m.strip().lower() for m in raw.split(",") if m.strip()]
+    if not modes or "all" in modes:
+        return None
+    return modes
+
+
+def mode_ok(status):
+    """True when this queue text is a mode the owner wants alerts for. If the mode can't be
+    read out of the text at all, it counts (better a false alarm than a missed one)."""
+    modes = owner_modes()
+    if modes is None:
+        return True
+    mode = queue_mode(status)
+    return not mode or any(m in mode for m in modes)
+
+
 def same_mode(mine, other):
     a, b = queue_mode(mine), queue_mode(other)
     return not a or not b or a == b
@@ -2091,15 +2112,19 @@ class SiegeBot(discord.Client):
             print(sp.stamp() + "  Could not post the ping.")
 
     # ---------- /queue safety check ----------
-    def queue_snapshot(self, board):
+    def queue_snapshot(self, board, owner_view=False):
         """pid -> 'queue' or 'unknown' for the active players on a board. Only somebody who is
-        QUEUING makes it unsafe; being in the menu or in a match is safe."""
+        QUEUING makes it unsafe; being in the menu or in a match is safe.
+        owner_view=True is for the bot owner's own alerts: only the modes in QUEUE_MODES count
+        (default ranked flex), so deathmatch or solo/duo queues are ignored."""
         snap = {}
         for pid in board.active_pids():
             if pid == ME_PID:
                 continue          # my own player never makes it "not safe" (I am the one queuing)
             kind = classify(self.status_for(pid)["status"])
             if kind == "queue":
+                if owner_view and not mode_ok(self.status_for(pid)["status"]):
+                    continue      # queuing, but in a mode I do not care about
                 snap[pid] = "queue"
             elif kind in ("unknown", "wait"):
                 snap[pid] = "unknown"
@@ -2115,23 +2140,23 @@ class SiegeBot(discord.Client):
             lines.append("\U0001F6A8 **Queuing:** " + ", ".join(queuing))
         return lines, names("unknown")
 
-    def queue_report(self, boards, with_channels=False):
+    def queue_report(self, boards, with_channels=False, owner_view=False):
         """Lines about everyone queuing on the given boards (empty = all safe)."""
         out = []
         for board in boards:
-            lines, _ = self.queue_lines(board, self.queue_snapshot(board))
+            lines, _ = self.queue_lines(board, self.queue_snapshot(board, owner_view))
             if lines:
                 if with_channels:
                     out.append("<#" + str(board.channel_id) + ">")
                 out.extend(lines)
         return out
 
-    def queue_report_all(self, boards):
+    def queue_report_all(self, boards, owner_view=False):
         """For /queueall: one line with everyone queuing on any of the boards. No channel names,
         and a person tracked in several channels is listed once."""
         names, seen = [], set()
         for board in boards:
-            for pid, kind in self.queue_snapshot(board).items():
+            for pid, kind in self.queue_snapshot(board, owner_view).items():
                 if kind == "queue" and pid not in seen:
                     seen.add(pid)
                     names.append(board.players[pid]["name"])
@@ -2229,9 +2254,10 @@ class SiegeBot(discord.Client):
                     continue
                 boards = [board]
             boards = [b for b in boards if self.board_allowed(b)]
+            owner_view = self.is_owner(user_id)
             bad = {}
             for board in boards:
-                for pid, kind in self.queue_snapshot(board).items():
+                for pid, kind in self.queue_snapshot(board, owner_view).items():
                     if kind == "queue":
                         # /queueall counts each person once, however many channels track them
                         bad[(0 if scope == 0 else board.channel_id, pid)] = kind
@@ -2239,8 +2265,8 @@ class SiegeBot(discord.Client):
             watch["seen"] = bad
             if not fresh:
                 continue
-            lines = (self.queue_report_all(boards) if scope == 0
-                     else self.queue_report(boards))
+            lines = (self.queue_report_all(boards, owner_view) if scope == 0
+                     else self.queue_report(boards, owner_view=owner_view))
             text = "<@" + str(user_id) + "> \U0001F534 **NOT SAFE TO QUEUE!**\n" + "\n".join(lines)
             mentions = discord.AllowedMentions(users=[discord.Object(id=user_id)])
             try:
@@ -3894,7 +3920,7 @@ async def queue_command(interaction: discord.Interaction):
             "Tracking is paused, so I cannot check right now: " + client.stopped_reason,
             ephemeral=True)
         return
-    snap = client.queue_snapshot(board)
+    snap = client.queue_snapshot(board, client.is_owner(interaction.user.id))
     bad = {(board.channel_id, p): k for p, k in snap.items() if k == "queue"}
     client.queue_watches[key] = {"channel_id": interaction.channel_id, "seen": dict(bad)}
     lines, unknown = client.queue_lines(board, snap)
@@ -3984,11 +4010,11 @@ async def queueall(interaction: discord.Interaction):
         return
     bad = {}
     for board in boards:
-        for pid, kind in client.queue_snapshot(board).items():
+        for pid, kind in client.queue_snapshot(board, True).items():
             if kind == "queue":
                 bad[(0, pid)] = kind
     client.queue_watches[key] = {"channel_id": interaction.channel_id, "seen": dict(bad)}
-    lines = client.queue_report_all(boards)
+    lines = client.queue_report_all(boards, True)
     if lines:
         text = "\u26A0\uFE0F **Someone is queuing:**\n" + "\n".join(lines)
     else:
