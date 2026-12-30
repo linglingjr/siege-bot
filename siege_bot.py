@@ -3051,6 +3051,7 @@ class SiegeBot(discord.Client):
             if gap > 0:
                 await asyncio.sleep(gap)
             self.last_request = time.time()
+            round_started = self.last_request     # the poll interval is counted from here
 
             ids = self.all_pids()      # the boards may have changed while waiting
             if not ids:
@@ -3147,7 +3148,7 @@ class SiegeBot(discord.Client):
             if time.time() - self.last_name_check >= NAME_CHECK_GAP:
                 self.last_name_check = time.time()
                 await self.refresh_one_name()
-                self.last_request = time.time()
+                self.last_request = time.time() - MIN_GAP + 1      # the next round may start in 1s
             # Redraw the boards in the background so Discord rate limits cannot stall polling.
             self.schedule_renders()
             for pid, kind in pings:
@@ -3156,6 +3157,10 @@ class SiegeBot(discord.Client):
                     if entry and pid not in board.locked_pids() and self.board_allowed(board):
                         await self.notify_ping(board, entry, kind)
             await self.check_queue_watches()
+            # Count the interval from when this round STARTED, not from when it ended, so a round
+            # that took 3 seconds is followed by a 2 second wait instead of a full 5 (rounds were
+            # about twice as far apart as POLL_SECONDS says when many players are tracked).
+            wait_next = max(0.5, self.poll - (time.time() - round_started))
 
 
 def fetch_batched(ids, auth, session_id, app_id, query_text):
@@ -3168,7 +3173,7 @@ def fetch_batched(ids, auth, session_id, app_id, query_text):
             return payload
         users.extend((sp.first_operation(payload).get("data") or {}).get("users") or [])
         if i + QUERY_BATCH < len(ids):
-            time.sleep(1)      # runs in a worker thread: a short pause between the batches
+            time.sleep(0.5)    # runs in a worker thread: a short pause between the batches
     return {"data": {"users": users}}
 
 
