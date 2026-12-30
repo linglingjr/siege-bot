@@ -2571,6 +2571,7 @@ class SiegeBot(discord.Client):
         urgent = queue_now != board.last_queue      # somebody started or stopped queuing
         gap_ok = force or urgent or time.time() - board.last_edit >= RENDER_GAP
         edited = False
+        tried = 0         # pictures sent in this pass (they are paced, see below)
         for index, page in enumerate(pages):
             sig = (stopped, len(pages), board.limit if locked else None, tuple(THEME["accent"]),
                    tuple((pid, self.shown_name(pid, p), self.status_for(pid)["status"],
@@ -2585,6 +2586,12 @@ class SiegeBot(discord.Client):
                 continue
             if have and not gap_ok:
                 continue      # changed, but this board was edited a moment ago: next round picks it up
+            if tried:
+                # Discord allows about 5 edits per 5 seconds in one channel. Going faster gets a
+                # 429 and then a wait of 15+ seconds for every following edit, which is far slower
+                # than just sending them one second apart.
+                await asyncio.sleep(1.1)
+            tried += 1
             text, png = await self.message_parts(board, index, stopped, pages)
 
             def files():
