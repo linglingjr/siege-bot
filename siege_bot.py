@@ -2560,6 +2560,13 @@ class SiegeBot(discord.Client):
                 pass  # already gone, or no permission: not a problem
             self.save()
 
+        # The red / green "safe to queue" message is tiny but it is the one that matters, so it is
+        # updated FIRST, before the heavy picture edits that Discord rate-limits (they used to make
+        # it show a queue that was already over). Only when it already exists, so a brand new
+        # board still posts its pictures before the safe / not safe message.
+        if board.safety_message_id and board.message_ids:
+            await self.update_safety(board, channel)
+
         queue_now = self.queue_set(board)
         urgent = queue_now != board.last_queue      # somebody started or stopped queuing
         gap_ok = force or urgent or time.time() - board.last_edit >= RENDER_GAP
@@ -2624,8 +2631,28 @@ class SiegeBot(discord.Client):
             stopped = self.stopped_text()
         boards = sorted(self.boards.values(),
                         key=lambda b: 0 if self.queue_set(b) != b.last_queue else 1)
-        for board in boards:
-            await self.render_board(board, stopped=stopped, force=force)
+        # All boards at once: Discord limits edits per channel, so one slow channel must not make
+        # every other channel wait for it.
+        results = await asyncio.gather(
+            *(self.render_board(b, stopped=stopped, force=force) for b in boards),
+            return_exceptions=True)
+        for result in results:
+            if isinstance(result, Exception):
+                print(sp.stamp() + "  A board update failed (" + type(result).__name__ + ").")
+
+    def schedule_renders(self):
+        """Starts a background redraw for every board that is not already being redrawn. Each board
+        has its own task, so a channel Discord is rate-limiting never holds up the other channels."""
+        for board in list(self.boards.values()):
+            task = getattr(board, "render_task", None)
+            if task is None or task.done():
+                board.render_task = asyncio.create_task(self.render_guarded(board))
+
+    async def render_guarded(self, board):
+        try:
+            await self.render_board(board, stopped=self.stopped_text())
+        except Exception as e:
+            print(sp.stamp() + "  Board update failed (" + type(e).__name__ + ").")
 
     async def render_and_matches(self):
         """Redraws the boards. Runs in the background so Discord's rate limits never hold up
@@ -3122,8 +3149,7 @@ class SiegeBot(discord.Client):
                 await self.refresh_one_name()
                 self.last_request = time.time()
             # Redraw the boards in the background so Discord rate limits cannot stall polling.
-            if not self.render_task or self.render_task.done():
-                self.render_task = asyncio.create_task(self.render_and_matches())
+            self.schedule_renders()
             for pid, kind in pings:
                 for board in list(self.boards.values()):
                     entry = board.players.get(pid)
