@@ -42,6 +42,12 @@ who is tracked, so share it carefully; /web reset:True makes a new link and the 
 working. On Railway: Settings > Networking > Generate Domain. Optional settings: WEB_BASE_URL (the
 site address, if /web says it is not set up) and WEB_PORT (only used when Railway gives no PORT).
 
+DAILY CLEAN-UP: every day at 7:00 AM (New York time) the bot refreshes EVERY channel: it deletes all
+the messages in it (pinned ones stay) and posts the queue tracker again. At 6:55 AM it first posts a
+warning in each channel. Settings: DAILY_REFRESH_TIME (like 07:00, or "off" to turn it off) and
+TIMEZONE (default America/New_York). It remembers in daily.json that today's refresh is done, so a
+restart never repeats it.
+
 BACKUPS: every 3 hours the bot copies tracked.json into a "backups" folder next to it (inside
 DATA_DIR, so on Railway it lives on your volume) and keeps the newest 20. A copy is only made when
 the list has players in it and is different from the last copy, so an empty list can never push
@@ -66,6 +72,8 @@ Type these in the channel you want to use:
     /untrackall           -> OWNER ONLY: stops tracking EVERYONE in THIS channel and deletes
                              this channel's status message
     /tracking             -> lists what is tracked in THIS channel, and how many slots are used
+    /checktracked [channel] -> OWNER ONLY: every name tracked in that channel (or this one),
+                             separated by commas (a file if the list is very long)
     /queue                -> TOGGLE. Turns queue alerts on for THIS channel: it says if it is safe to
                              queue now, then pings you if anyone starts queuing.
                              Run it again to turn the alerts off. (Kept in memory only, so a
@@ -200,6 +208,7 @@ FOLDER = os.path.dirname(os.path.abspath(__file__))
 DATA_DIR = os.environ.get("DATA_DIR", "").strip() or FOLDER
 DATA_FILE = os.path.join(DATA_DIR, "tracked.json")
 TICKET_FILE = os.path.join(DATA_DIR, "ticket.txt")
+DAILY_FILE = os.path.join(DATA_DIR, "daily.json")   # which days the 7 AM warning / refresh already ran
 MYPLAYER_FILE = os.path.join(DATA_DIR, "myplayer.json")   # which player is "me" (see /myplayer)
 ME_PID = None    # the owner's own player (/myplayer): free (uses no slot) and shown as "(you)"
 SEED_FILE = os.path.join(DATA_DIR, "ticket_seed.txt")  # fingerprint (not the ticket) of the last UBI_AUTHORIZATION used
@@ -1018,6 +1027,44 @@ def build_board_image(rows, avatar_cache, header=None):
     return out.getvalue()
 
 
+def daily_time():
+    """(hour, minute) of the daily refresh from DAILY_REFRESH_TIME (default 07:00), or None = off."""
+    raw = os.environ.get("DAILY_REFRESH_TIME", "07:00").strip().lower()
+    if raw in ("off", "no", "none", "0", "false"):
+        return None
+    match = re.fullmatch(r"(\d{1,2}):(\d{2})", raw)
+    if match and int(match.group(1)) < 24 and int(match.group(2)) < 60:
+        return int(match.group(1)), int(match.group(2))
+    return 7, 0
+
+
+def daily_zone():
+    name = os.environ.get("TIMEZONE", "").strip() or "America/New_York"
+    try:
+        from zoneinfo import ZoneInfo
+        return ZoneInfo(name)
+    except Exception:
+        return None
+
+
+def load_daily():
+    try:
+        with open(DAILY_FILE, "r", encoding="utf-8") as f:
+            data = json.load(f)
+        return data if isinstance(data, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def save_daily(data):
+    try:
+        os.makedirs(DATA_DIR, exist_ok=True)
+        with open(DAILY_FILE, "w", encoding="utf-8") as f:
+            json.dump(data, f)
+    except OSError:
+        print(sp.stamp() + "  Could not save daily.json (check DATA_DIR).")
+
+
 def local_time_text(ts):
     """Time like '4:57 PM EST' in the TIMEZONE setting (default America/New_York)."""
     name = os.environ.get("TIMEZONE", "").strip() or "America/New_York"
@@ -1732,6 +1779,93 @@ class SiegeBot(discord.Client):
         await self.render_all(force=True)
         self.wake.set()
 
+    # ---------- the daily 7 AM clean-up ----------
+    async def daily_refresh_board(self, board):
+        """Deletes every message in one board's channel (pinned stay) and posts the board again."""
+        channel = self.get_channel(board.channel_id) or await self.fetch_channel(board.channel_id)
+        board.limit = await self.limit_for_owner(board)
+        perms = (channel.permissions_for(channel.guild.me)
+                 if getattr(channel, "guild", None) else None)
+        lock = self.render_locks.setdefault(board.channel_id, asyncio.Lock())
+        async with lock:
+            if perms is not None and perms.manage_messages and perms.read_message_history:
+                await channel.purge(limit=None, check=lambda m: not m.pinned)
+                board.message_ids = []
+                board.safety_message_id = None
+                self.save()
+            else:
+                await self.delete_board_messages(channel, board)
+                await self.delete_safety(channel, board)
+        board.render_sigs = {}
+        board.safety_sig = None
+        board.last_edit = 0.0
+        await self.render_board(board, stopped=self.stopped_text(), force=True)
+
+    async def daily_warn(self, minutes, label):
+        """Posts the 'clean-up in 5 minutes' warning in every channel that has a board."""
+        text = ("\u26A0\uFE0F **Heads up:** at **" + label + "** (in about " + str(minutes)
+                + " minute" + ("s" if minutes != 1 else "") + ") I will delete every message in this "
+                "channel (pinned messages stay) and post the queue tracker again.")
+        sent = 0
+        for board in list(self.boards.values()):
+            if not self.board_allowed(board):
+                continue
+            try:
+                channel = self.get_channel(board.channel_id) or await self.fetch_channel(board.channel_id)
+                await channel.send(text, allowed_mentions=discord.AllowedMentions.none())
+                sent += 1
+            except discord.HTTPException:
+                print(sp.stamp() + "  Could not post the daily clean-up warning in a channel.")
+            await asyncio.sleep(1)
+        print(sp.stamp() + "  Daily clean-up warning posted in " + str(sent) + " channel(s).")
+
+    async def daily_refresh(self):
+        done, failed = 0, 0
+        for board in list(self.boards.values()):
+            if not self.board_allowed(board):
+                continue
+            try:
+                await self.daily_refresh_board(board)
+                done += 1
+            except Exception as e:      # one broken channel must not stop the others
+                failed += 1
+                print(sp.stamp() + "  Daily clean-up failed in a channel (" + type(e).__name__ + ").")
+            await asyncio.sleep(2)
+        self.wake.set()
+        print(sp.stamp() + "  Daily clean-up finished: " + str(done) + " channel(s) refreshed, "
+              + str(failed) + " failed.")
+
+    async def daily_loop(self):
+        """Every day at DAILY_REFRESH_TIME: a warning 5 minutes before, then the clean-up."""
+        await self.wait_until_ready()
+        when = daily_time()
+        if when is None:
+            print(sp.stamp() + "  The daily clean-up is off (DAILY_REFRESH_TIME).")
+            return
+        zone = daily_zone()
+        print(sp.stamp() + "  The daily clean-up is on: every day at %02d:%02d (%s)."
+              % (when[0], when[1], zone or "server time"))
+        while True:
+            try:
+                now = datetime.now(zone) if zone else datetime.now().astimezone()
+                today = now.strftime("%Y-%m-%d")
+                target = now.replace(hour=when[0], minute=when[1], second=0, microsecond=0)
+                secs = (target - now).total_seconds()
+                state = load_daily()
+                if 0 < secs <= 300 and state.get("warned") != today and state.get("done") != today:
+                    state["warned"] = today
+                    save_daily(state)         # saved first, so a restart never warns twice
+                    label = target.strftime("%I:%M %p %Z").lstrip("0")
+                    await self.daily_warn(max(1, int(secs // 60 + (1 if secs % 60 else 0))), label)
+                elif -1800 <= secs <= 0 and state.get("done") != today:
+                    state["done"] = today
+                    save_daily(state)         # saved first, so a restart never repeats it
+                    print(sp.stamp() + "  Starting the daily clean-up.")
+                    await self.daily_refresh()
+            except Exception as e:      # never let this loop die
+                print(sp.stamp() + "  Daily clean-up loop problem (" + type(e).__name__ + ").")
+            await asyncio.sleep(15)
+
     async def theme_loop(self):
         """Picks a new random board colour every 24 hours (and on the very first start)."""
         await self.wait_until_ready()
@@ -1946,6 +2080,7 @@ class SiegeBot(discord.Client):
         asyncio.create_task(self.limit_loop())
         asyncio.create_task(self.stats_loop())
         asyncio.create_task(self.theme_loop())
+        asyncio.create_task(self.daily_loop())
         asyncio.create_task(self.start_web())
         asyncio.create_task(self.backup_loop())
 
@@ -3515,6 +3650,34 @@ async def tracking(interaction: discord.Interaction):
     await interaction.followup.send(text[:1900], ephemeral=True)
 
 
+@client.tree.command(name="checktracked",
+                     description="Owner only: list the names tracked in a channel, separated by commas")
+@app_commands.describe(channel="The channel to look at (leave blank for this one)")
+@app_commands.default_permissions(manage_guild=True)
+@app_commands.guild_only()
+async def checktracked(interaction: discord.Interaction,
+                       channel: Optional[discord.TextChannel] = None):
+    if not client.is_owner(interaction.user.id):
+        await interaction.response.send_message("Only the bot owner can use this.", ephemeral=True)
+        return
+    target_id = channel.id if channel else interaction.channel_id
+    board = client.boards.get(target_id)
+    if board is None or not board.players:
+        await interaction.response.send_message(
+            "Nobody is tracked in <#" + str(target_id) + ">.", ephemeral=True)
+        return
+    names = [p["name"] for p in board.players.values()]
+    joined = ", ".join(names)
+    head = "**" + str(len(names)) + " tracked in <#" + str(target_id) + ">:**\n"
+    if len(head) + len(joined) <= 1900:
+        await interaction.response.send_message(head + joined, ephemeral=True)
+    else:
+        await interaction.response.send_message(
+            head + "That is too long for one message, so here it is as a file.",
+            file=discord.File(io.BytesIO(joined.encode("utf-8")), filename="tracked_names.txt"),
+            ephemeral=True)
+
+
 @client.tree.command(name="slotrefresh",
                      description="Owner only: clear this channel and post its status board again")
 @app_commands.default_permissions(manage_guild=True)
@@ -3679,6 +3842,7 @@ async def help_command(interaction: discord.Interaction):
         lines.append("**/slotrefresh**: clear this channel (pinned messages stay) and post its board again.")
         lines.append("**/slotrefreshall**: redraw the status board in every channel (add `clear` to also clear each channel first).")
         lines.append("**/untrackall**: stop tracking everyone in this channel.")
+        lines.append("**/checktracked** `[channel]`: list every name tracked in a channel, separated by commas.")
         lines.append("**/queueall**: turn queue alerts for every channel on or off.")
         lines.append("**/myplayer** `name`: automatic alert: when YOU start queuing I check "
                      "everyone else and ping you if anyone is queuing too.")
